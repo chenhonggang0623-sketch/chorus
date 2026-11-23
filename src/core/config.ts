@@ -1,4 +1,12 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitOrThrow } from './git.ts';
@@ -11,6 +19,16 @@ export interface Paths {
   worktrees: string;
   settings: string;
 }
+
+export interface RepoConfig {
+  permissionMode: 'acceptEdits' | 'bypassPermissions';
+  copyToWorktree: string[];
+}
+
+export const DEFAULT_CONFIG: RepoConfig = {
+  permissionMode: 'bypassPermissions',
+  copyToWorktree: ['.claude', 'CLAUDE.md', 'AGENTS.md', '.mcp.json', '.env', '.env.local'],
+};
 
 export function findRepoRoot(cwd: string = process.cwd()): string {
   return gitOrThrow(cwd, 'rev-parse', '--show-toplevel');
@@ -66,4 +84,48 @@ export function ensureGitignore(repo: string): void {
   const current = existsSync(path) ? readFileSync(path, 'utf8') : '';
   if (current.split('\n').some((line) => line.trim() === '.chorus/')) return;
   appendFileSync(path, `${current === '' || current.endsWith('\n') ? '' : '\n'}.chorus/\n`);
+}
+
+export function loadRepoConfig(paths: Paths): RepoConfig {
+  const path = join(paths.root, 'config.json');
+  if (!existsSync(path)) {
+    return { ...DEFAULT_CONFIG, copyToWorktree: [...DEFAULT_CONFIG.copyToWorktree] };
+  }
+  const raw = JSON.parse(readFileSync(path, 'utf8')) as Partial<RepoConfig>;
+  return {
+    permissionMode: raw.permissionMode === 'acceptEdits' ? 'acceptEdits' : 'bypassPermissions',
+    copyToWorktree: Array.isArray(raw.copyToWorktree)
+      ? raw.copyToWorktree
+      : [...DEFAULT_CONFIG.copyToWorktree],
+  };
+}
+
+export function writeRepoConfigIfMissing(paths: Paths): RepoConfig {
+  const path = join(paths.root, 'config.json');
+  if (!existsSync(path)) {
+    writeFileSync(path, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`);
+  }
+  return loadRepoConfig(paths);
+}
+
+export function copyRepoFiles(repo: string, dest: string, entries: string[]): void {
+  for (const entry of entries) {
+    let names: string[];
+    if (entry.includes('*')) {
+      const pattern = new RegExp(
+        `^${entry.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`,
+      );
+      names = readdirSync(repo).filter((name) => pattern.test(name));
+    } else {
+      names = existsSync(join(repo, entry)) ? [entry] : [];
+    }
+    for (const name of names) {
+      cpSync(join(repo, name), join(dest, name), {
+        recursive: true,
+        force: true,
+        filter: (src) =>
+          !/[\\/]\.claude[\\/]worktrees([\\/]|$)/.test(src) && !/[\\/]\.git([\\/]|$)/.test(src),
+      });
+    }
+  }
 }

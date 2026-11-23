@@ -24,11 +24,18 @@ const AUDIT_TOOLS = [
   'Bash(git status *)',
 ].join(',');
 
-function commonFlags(settingsPath: string, outputFormat: string, testCommand?: string): string[] {
+export type PermissionMode = 'acceptEdits' | 'bypassPermissions';
+
+function commonFlags(
+  settingsPath: string,
+  outputFormat: string,
+  testCommand: string | undefined,
+  permissionMode: PermissionMode,
+): string[] {
   const allowed = testCommand ? `${ALLOWED_TOOLS},Bash(${testCommand})` : ALLOWED_TOOLS;
   return [
     '--permission-mode',
-    'acceptEdits',
+    permissionMode,
     '--permission-prompts',
     'none',
     '--output-format',
@@ -48,11 +55,17 @@ export function buildAgentArgs(input: {
   settingsPath: string;
   outputFormat?: 'json' | 'stream-json';
   testCommand?: string;
+  permissionMode?: PermissionMode;
 }): string[] {
   return [
     '-p',
     input.prompt,
-    ...commonFlags(input.settingsPath, input.outputFormat ?? 'json', input.testCommand),
+    ...commonFlags(
+      input.settingsPath,
+      input.outputFormat ?? 'json',
+      input.testCommand,
+      input.permissionMode ?? 'acceptEdits',
+    ),
   ];
 }
 
@@ -62,13 +75,19 @@ export function buildResumeArgs(input: {
   settingsPath: string;
   outputFormat?: 'json' | 'stream-json';
   testCommand?: string;
+  permissionMode?: PermissionMode;
 }): string[] {
   return [
     '--resume',
     input.sessionId,
     '-p',
     input.prompt,
-    ...commonFlags(input.settingsPath, input.outputFormat ?? 'json', input.testCommand),
+    ...commonFlags(
+      input.settingsPath,
+      input.outputFormat ?? 'json',
+      input.testCommand,
+      input.permissionMode ?? 'acceptEdits',
+    ),
   ];
 }
 

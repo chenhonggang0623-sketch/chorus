@@ -3,11 +3,14 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
+  copyRepoFiles,
   ensureGitignore,
   ensureChorusDirs,
   findRepoRoot,
   chorusPaths,
+  loadRepoConfig,
   writeAgentSettings,
+  writeRepoConfigIfMissing,
   type Paths,
 } from './core/config.ts';
 import { openDb } from './core/db.ts';
@@ -77,6 +80,8 @@ async function cmdNew(id: string | undefined): Promise<void> {
       base: brief.base,
       root: paths.root,
     });
+    const config = loadRepoConfig(paths);
+    copyRepoFiles(repo, worktree.path, config.copyToWorktree);
     const logPath = join(dir, 'session.log');
     const pid = spawnDetached({
       bin: BIN,
@@ -85,6 +90,7 @@ async function cmdNew(id: string | undefined): Promise<void> {
         settingsPath: paths.settings,
         outputFormat: 'stream-json',
         testCommand: brief.testCommand,
+        permissionMode: config.permissionMode,
       }),
       cwd: worktree.path,
       logPath,
@@ -205,6 +211,7 @@ async function cmdResume(id: string | undefined, prompt: string): Promise<void> 
   if (!task.sessionId) die(`task ${id} has no session id to resume`);
   if (task.status === 'blocked' || task.status === 'needs-human') transition(db, id, 'running');
   const logPath = join(taskDir(paths, id), 'session.log');
+  const config = loadRepoConfig(paths);
   const pid = spawnDetached({
     bin: BIN,
     args: buildResumeArgs({
@@ -215,6 +222,7 @@ async function cmdResume(id: string | undefined, prompt: string): Promise<void> 
       settingsPath: paths.settings,
       outputFormat: 'stream-json',
       testCommand: task.testCommand,
+      permissionMode: config.permissionMode,
     }),
     cwd: worktree,
     logPath,
@@ -227,8 +235,9 @@ function cmdInit(): void {
   const { repo, paths } = setup();
   openDb(paths.db);
   writeAgentSettings(paths);
+  const config = writeRepoConfigIfMissing(paths);
   ensureGitignore(repo);
-  console.log(`chorus initialized at ${paths.root}`);
+  console.log(`chorus initialized at ${paths.root} (permissionMode=${config.permissionMode})`);
 }
 
 async function main(): Promise<void> {
