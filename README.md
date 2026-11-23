@@ -11,12 +11,14 @@
 - git 2.x
 - 目标仓库已初始化并至少有一个提交
 
+完整使用教程见 [docs/tutorial.md](docs/tutorial.md)：心智模型、第一个任务、并行 3 任务、返工、冲突处理、权限契约、常见问题。
+
 ## 快速开始
 
 在目标仓库根目录执行：
 
 ```bash
-node /path/to/ALL-IN-ONE/src/cli.ts init
+node /path/to/chorus/src/cli.ts init
 ```
 
 `init` 会创建 `.chorus/`（并写入 `.gitignore`）、初始化 `state.db`、生成 `agent-settings.json`（权限白名单/黑名单 + Stop hook）。
@@ -25,7 +27,7 @@ node /path/to/ALL-IN-ONE/src/cli.ts init
 
 ```bash
 mkdir -p .chorus/tasks/t1
-cp /path/to/ALL-IN-ONE/src/templates/brief.md .chorus/tasks/t1/brief.md
+cp /path/to/chorus/src/templates/brief.md .chorus/tasks/t1/brief.md
 $EDITOR .chorus/tasks/t1/brief.md
 ```
 
