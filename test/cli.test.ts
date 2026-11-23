@@ -30,6 +30,10 @@ function fakeClaude(): string {
   writeFileSync(
     bin,
     `#!/bin/sh
+if [ -n "$CHORUS_ARGS_LOG" ]; then
+  echo '---' >> "$CHORUS_ARGS_LOG"
+  for a in "$@"; do echo "$a" >> "$CHORUS_ARGS_LOG"; done
+fi
 case "$*" in
   *"--permission-mode plan"*)
     case "$*" in
@@ -122,6 +126,29 @@ test('new launches a session and records it', () => {
   assert.equal(row.status, 'running');
   assert.equal(row.session_id, 'sess-1');
   assert.equal(existsSync(join(repo, '.chorus', 'worktrees', 't1', 'a.txt')), true);
+});
+
+test('new copies project config into the worktree and runs in bypass mode', () => {
+  const repo = makeRepo();
+  const bin = fakeClaude();
+  writeFileSync(join(repo, 'CLAUDE.md'), 'project rules\n');
+  mkdirSync(join(repo, '.claude', 'skills', 'foo'), { recursive: true });
+  writeFileSync(join(repo, '.claude', 'skills', 'foo', 'SKILL.md'), 'skill\n');
+  assert.equal(chorus(repo, bin, 'init').status, 0);
+  mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
+  writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
+  const argsLog = join(repo, 'args.log');
+  process.env.CHORUS_ARGS_LOG = argsLog;
+
+  const r = chorus(repo, bin, 'new', 't1');
+  delete process.env.CHORUS_ARGS_LOG;
+
+  assert.equal(r.status, 0, r.stderr);
+  const wt = join(repo, '.chorus', 'worktrees', 't1');
+  assert.equal(readFileSync(join(wt, 'CLAUDE.md'), 'utf8'), 'project rules\n');
+  assert.equal(readFileSync(join(wt, '.claude', 'skills', 'foo', 'SKILL.md'), 'utf8'), 'skill\n');
+  const args = readFileSync(argsLog, 'utf8');
+  assert.match(args, /bypassPermissions/);
 });
 
 test('new rejects a brief with missing fields', () => {

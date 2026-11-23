@@ -21,7 +21,7 @@
 node /path/to/chorus/src/cli.ts init
 ```
 
-`init` 会创建 `.chorus/`（并写入 `.gitignore`）、初始化 `state.db`、生成 `agent-settings.json`（权限白名单/黑名单 + Stop hook）。
+`init` 会创建 `.chorus/`（并写入 `.gitignore`）、初始化 `state.db`、生成 `agent-settings.json`（权限白名单/黑名单 + Stop hook）和 `config.json`（`permissionMode` 与 worktree 复制清单）。
 
 为每个任务准备 brief：
 
@@ -74,11 +74,22 @@ node src/cli.ts resume t1     # 审计 BLOCK 后回原会话返工
 `queued → running → auditing → pass|blocked → merged`，任何阶段可转 `needs-human`。
 事件只追加到 `events` 表；`status --report` 输出墙钟与人工介入次数。
 
+## 与真实使用等价
+
+会话是普通 `claude -p`，默认继承你的全局 settings、hooks、插件、CLAUDE.md、skills 和 MCP servers。此外 `new` 会把仓库根下这些 **untracked 项目配置**复制进 worktree（清单在 `.chorus/config.json` 的 `copyToWorktree`）：
+
+```
+.claude/  CLAUDE.md  AGENTS.md  .mcp.json  .env  .env.local
+```
+
+`.claude/worktrees` 与 `.git` 永远不复制。项目级 skills、本地 settings、项目 MCP 因此与主检出行为一致。
+
+`permissionMode` 默认 `bypassPermissions`：headless 会话没人能回答权限弹窗，bypass 让 MCP/插件工具与真实交互式使用一致。deny 规则仍然生效——`git push`、`git reset --hard`、`rm -rf` 照样被拦（Claude Code 文档："a deny rule that matches the command blocks it"）。改成 `acceptEdits` 可恢复保守模式。
+
 ## 安全契约
 
-- 会话以 `--permission-mode acceptEdits` 运行，权限提示一律拒绝（`--permission-prompts none`）。
-- 允许：Edit / Write / Read / Glob / Grep / `git status|diff|log|add|commit`。
-- 禁止：`git push`、`git reset --hard`、`rm -rf`。
+- deny（任何模式下都拦）：`git push`、`git reset --hard`、`rm -rf`。
+- bypass 模式不防提示注入，只在可信仓库、本机或隔离环境使用。Claude Code 文档原文："`bypassPermissions` offers no protection against prompt injection or unintended actions."
 - brief 的 allowed paths 是白名单；审计会检查越界改动。
 - v0.1 不推送任何东西；何时推给 CI 由你决定。
 
@@ -89,6 +100,7 @@ node src/cli.ts resume t1     # 审计 BLOCK 后回原会话返工
 - `claude --bg` 在未信任目录会被拒绝，因此后台会话走后台 `claude -p`。
 - 从 Claude Code 桌面 App 的 Bash 工具里启动 chorus，会话会报 `Not logged in`：macOS 把 node 子进程的 keychain 归因到宿主进程，拿不到凭据。请在普通终端运行 chorus 命令；同一个命令在终端里正常。
 - 审计使用 plan 模式只读运行；若模型未按要求输出首行 `VERDICT: PASS|BLOCK`，任务转 `needs-human`。
+- 后台会话可能忽略 bypass 请求（日志出现 "Bypass permissions was requested at launch and ignored"）。此时在 `~/.claude/settings.json` 加 `"skipDangerousModePermissionPrompt": true`，或把 `config.json` 的 `permissionMode` 改为 `acceptEdits`。
 
 ## 路线
 

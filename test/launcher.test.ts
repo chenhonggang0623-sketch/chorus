@@ -74,6 +74,16 @@ test('buildAgentArgs allows the task test command', () => {
   assert.match(valueOf(args, '--allowedTools'), /Bash\(grep -q feature a\.txt\)/);
 });
 
+test('buildAgentArgs can run in bypassPermissions for parity', () => {
+  const args = buildAgentArgs({
+    prompt: 'x',
+    settingsPath: '/tmp/s.json',
+    permissionMode: 'bypassPermissions',
+  });
+  assert.equal(valueOf(args, '--permission-mode'), 'bypassPermissions');
+  assert.match(valueOf(args, '--disallowedTools'), /Bash\(git push \*\)/);
+});
+
 test('buildAuditArgs runs read-only plan mode', () => {
   const args = buildAuditArgs({ prompt: 'audit', settingsPath: '/tmp/s.json' });
   assert.equal(args[0], '-p');

@@ -56,12 +56,13 @@ cd /path/to/your-repo
 node /path/to/chorus/src/cli.ts init
 ```
 
-`init` 做四件事，且可重复执行：
+`init` 做五件事，且可重复执行：
 
 1. 创建 `.chorus/{tasks,worktrees}` 和 `state.db`
 2. 生成 `.chorus/agent-settings.json`：会话权限 allow/deny + Stop hook
-3. 把 `.chorus/` 写进仓库的 `.gitignore`
-4. 不碰你现有的 `.claude/` 配置
+3. 生成 `.chorus/config.json`：`permissionMode` 与 worktree 复制清单
+4. 把 `.chorus/` 写进仓库的 `.gitignore`
+5. 不碰你现有的 `.claude/` 配置
 
 建议加个 alias：
 
@@ -257,27 +258,46 @@ chorus merge order-export
 
 冲突通常说明拆任务时文件边界没守住。把这次的教训写回下一轮 brief 的白名单。
 
-## 10. 权限与安全契约
+## 10. 与真实使用等价
 
-每个会话以 `--permission-mode acceptEdits --permission-prompts none` 启动：没人能回答权限弹窗，所以凡是未被允许的操作一律自动拒绝。
+Chorus 的会话就是普通 `claude -p`，默认继承你真实使用 Claude Code 的全部环境：
 
-允许：
+- 全局 `~/.claude/settings.json` 与 hooks
+- 已安装插件（commands / agents / hooks）
+- 全局 `CLAUDE.md`、auto-memory
+- MCP servers（全局 + 项目 `.mcp.json`）
+- skills（全局、插件、项目 `.claude/skills`）
 
-- 文件工具：Read / Write / Edit / Glob / Grep
-- git：`status`、`diff`、`log`、`add`、`commit`
-- 该任务的 test command
+**项目级配置的坑**：worktree 只包含 git 跟踪的文件。仓库根下 untracked 的 `.claude/`、`CLAUDE.md`、`.mcp.json`、`.env*` 不会自动出现在 worktree 里。`new` 会按 `.chorus/config.json` 的 `copyToWorktree` 清单把它们复制过去（`.claude/worktrees` 与 `.git` 除外），所以项目级 skills、本地权限、项目 MCP 与主检出行为一致。
 
-禁止（deny 优先）：
+想加要复制的东西（例如 `docs/`、`config/local.yaml`），编辑 `.chorus/config.json`：
+
+```json
+{
+  "permissionMode": "bypassPermissions",
+  "copyToWorktree": [".claude", "CLAUDE.md", ".mcp.json", ".env*", "config/local.yaml"]
+}
+```
+
+支持 `*` 通配；目录递归复制。
+
+## 11. 权限与安全契约
+
+headless 会话没人能回答权限弹窗，所以默认 `permissionMode: "bypassPermissions"`：MCP、插件工具、任意 Bash 命令都直接执行，与你在交互式 Claude 里点"允许"等价。
+
+仍然生效的 deny 规则（任何模式都拦）：
 
 - `git push`
 - `git reset --hard`
 - `rm -rf`
 
-实际后果：会话里 `cat`、`ls` 这类命令会被拒，agent 一般会自动改用 Read/Glob。这不是故障。需要扩展时，改 `.chorus/agent-settings.json` 的 `permissions.allow`（CLI 侧列表在 `src/core/launcher.ts`，两处都改最稳）。
+注意：deny 只覆盖这三类。bypass 模式不防提示注入——Claude Code 文档原文："`bypassPermissions` offers no protection against prompt injection or unintended actions." 只在可信仓库使用；不确定时把 `config.json` 改成 `"acceptEdits"`，回到"文件编辑自动批、其余拒绝"的保守模式。
+
+会话日志里出现 `Bypass permissions was requested at launch and ignored` 时：在 `~/.claude/settings.json` 加 `"skipDangerousModePermissionPrompt": true`，或退回 `acceptEdits`。
 
 v0.1 不推送任何分支。何时推到远端、何时让 CI 跑，由你在合并后手动决定。
 
-## 11. 常见问题
+## 12. 常见问题
 
 **`Not logged in · Please run /login`**
 在 Claude Code 桌面 App 的 Bash 工具里启动了会话。改在普通终端跑；产品本身没有问题。
@@ -300,7 +320,7 @@ brief 少字段。goal、allowed paths、acceptance、test command、base、deli
 **成本参考**
 单任务真实端到端约 $0.3-0.5、3-10 分钟；5 个任务一轮约 $1.5-2.5。
 
-## 12. 每日工作流清单
+## 13. 每日工作流清单
 
 1. 拆任务：每个任务一份 brief，确认 allowed paths 两两不相交
 2. `chorus new <id>` × 2-3
@@ -311,7 +331,7 @@ brief 少字段。goal、allowed paths、acceptance、test command、base、deli
 7. 一轮结束 → `chorus status --report` 记录墙钟和人工介入次数
 8. 手动推送到远端，决定是否让 CI 跑
 
-## 13. 限制与下一步
+## 14. 限制与下一步
 
 - 审计与开发默认同模型，盲区同源；重要任务建议人工过一遍 audit.md。
 - `node:sqlite` 仍标记 experimental；API 变动时回退 `better-sqlite3` 只改 `src/core/db.ts`。

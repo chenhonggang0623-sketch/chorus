@@ -1,0 +1,60 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  chorusPaths,
+  copyRepoFiles,
+  loadRepoConfig,
+  writeRepoConfigIfMissing,
+} from '../src/core/config.ts';
+
+function tmpRepo(): string {
+  const repo = mkdtempSync(join(tmpdir(), 'chorus-cfg-'));
+  mkdirSync(join(repo, '.chorus'), { recursive: true });
+  return repo;
+}
+
+test('writeRepoConfigIfMissing defaults to bypassPermissions with a copy list', () => {
+  const repo = tmpRepo();
+  const paths = chorusPaths(repo);
+  const config = writeRepoConfigIfMissing(paths);
+  assert.equal(config.permissionMode, 'bypassPermissions');
+  assert.ok(config.copyToWorktree.includes('.claude'));
+  assert.ok(config.copyToWorktree.includes('CLAUDE.md'));
+  const onDisk = JSON.parse(readFileSync(join(repo, '.chorus', 'config.json'), 'utf8'));
+  assert.equal(onDisk.permissionMode, 'bypassPermissions');
+});
+
+test('writeRepoConfigIfMissing keeps an existing file', () => {
+  const repo = tmpRepo();
+  const paths = chorusPaths(repo);
+  writeFileSync(
+    join(repo, '.chorus', 'config.json'),
+    JSON.stringify({ permissionMode: 'acceptEdits', copyToWorktree: [] }),
+  );
+  const config = loadRepoConfig(paths);
+  assert.equal(config.permissionMode, 'acceptEdits');
+  assert.deepEqual(config.copyToWorktree, []);
+});
+
+test('copyRepoFiles copies .claude and CLAUDE.md but not .claude/worktrees', () => {
+  const repo = tmpRepo();
+  const dest = mkdtempSync(join(tmpdir(), 'chorus-wt-'));
+  mkdirSync(join(repo, '.claude', 'skills', 'foo'), { recursive: true });
+  writeFileSync(join(repo, '.claude', 'skills', 'foo', 'SKILL.md'), 'skill\n');
+  mkdirSync(join(repo, '.claude', 'worktrees', 'old'), { recursive: true });
+  writeFileSync(join(repo, '.claude', 'worktrees', 'old', 'x'), 'x\n');
+  writeFileSync(join(repo, 'CLAUDE.md'), 'rules\n');
+  writeFileSync(join(repo, '.mcp.json'), '{"mcpServers":{}}\n');
+  writeFileSync(join(repo, '.env'), 'A=1\n');
+
+  copyRepoFiles(repo, dest, ['.claude', 'CLAUDE.md', '.mcp.json', '.env']);
+
+  assert.equal(readFileSync(join(dest, '.claude', 'skills', 'foo', 'SKILL.md'), 'utf8'), 'skill\n');
+  assert.equal(readFileSync(join(dest, 'CLAUDE.md'), 'utf8'), 'rules\n');
+  assert.equal(readFileSync(join(dest, '.mcp.json'), 'utf8'), '{"mcpServers":{}}\n');
+  assert.equal(readFileSync(join(dest, '.env'), 'utf8'), 'A=1\n');
+  assert.equal(existsSync(join(dest, '.claude', 'worktrees')), false);
+});
