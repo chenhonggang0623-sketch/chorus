@@ -1,0 +1,127 @@
+import type { Brief } from './brief.ts';
+
+const ALLOWED_TOOLS = [
+  'Write',
+  'Edit',
+  'Read',
+  'Glob',
+  'Grep',
+  'Bash(git status *)',
+  'Bash(git diff *)',
+  'Bash(git log *)',
+  'Bash(git add *)',
+  'Bash(git commit *)',
+].join(',');
+
+const DENIED_TOOLS = ['Bash(git push *)', 'Bash(git reset --hard *)', 'Bash(rm -rf *)'].join(',');
+
+const AUDIT_TOOLS = [
+  'Read',
+  'Glob',
+  'Grep',
+  'Bash(git diff *)',
+  'Bash(git log *)',
+  'Bash(git status *)',
+].join(',');
+
+function commonFlags(settingsPath: string, outputFormat: string, testCommand?: string): string[] {
+  const allowed = testCommand ? `${ALLOWED_TOOLS},Bash(${testCommand})` : ALLOWED_TOOLS;
+  return [
+    '--permission-mode',
+    'acceptEdits',
+    '--permission-prompts',
+    'none',
+    '--output-format',
+    outputFormat,
+    ...(outputFormat === 'stream-json' ? ['--verbose'] : []),
+    '--settings',
+    settingsPath,
+    '--allowedTools',
+    allowed,
+    '--disallowedTools',
+    DENIED_TOOLS,
+  ];
+}
+
+export function buildAgentArgs(input: {
+  prompt: string;
+  settingsPath: string;
+  outputFormat?: 'json' | 'stream-json';
+  testCommand?: string;
+}): string[] {
+  return [
+    '-p',
+    input.prompt,
+    ...commonFlags(input.settingsPath, input.outputFormat ?? 'json', input.testCommand),
+  ];
+}
+
+export function buildResumeArgs(input: {
+  sessionId: string;
+  prompt: string;
+  settingsPath: string;
+  outputFormat?: 'json' | 'stream-json';
+  testCommand?: string;
+}): string[] {
+  return [
+    '--resume',
+    input.sessionId,
+    '-p',
+    input.prompt,
+    ...commonFlags(input.settingsPath, input.outputFormat ?? 'json', input.testCommand),
+  ];
+}
+
+export function buildAuditArgs(input: { prompt: string; settingsPath: string }): string[] {
+  return [
+    '-p',
+    input.prompt,
+    '--permission-mode',
+    'plan',
+    '--permission-prompts',
+    'none',
+    '--output-format',
+    'json',
+    '--settings',
+    input.settingsPath,
+    '--allowedTools',
+    AUDIT_TOOLS,
+  ];
+}
+
+export function buildAgentPrompt(brief: Brief, task: { id: string; branch: string }): string {
+  return `# Task ${task.id} on branch ${task.branch}
+
+## goal
+${brief.goal}
+
+## non-goals
+${brief.nonGoals || '(none stated)'}
+
+## allowed paths (whitelist: touch nothing else)
+${brief.allowedPaths.map((p) => `- ${p}`).join('\n')}
+
+## acceptance
+${brief.acceptance}
+
+## test command
+${brief.testCommand}
+
+## base branch
+${brief.base}
+
+## deliverables
+${brief.deliverables}
+
+## escalate when
+${brief.escalateWhen}
+
+## Contract
+- Work only inside this worktree, and only within the allowed paths above.
+- Run the test command yourself and paste the evidence into result.md.
+- Commit your work on the current branch with a clear message.
+- Never run git push, git reset --hard, or rm -rf.
+- If the escalate condition happens, stop and write result.md with a BLOCKED section stating what a human must decide.
+- Finish by writing result.md: summary of changes, tests run with their output, open questions.
+`;
+}

@@ -1,0 +1,264 @@
+#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {
+  ensureGitignore,
+  ensureChorusDirs,
+  findRepoRoot,
+  chorusPaths,
+  writeAgentSettings,
+  type Paths,
+} from './core/config.ts';
+import { openDb } from './core/db.ts';
+import { createTask, getTask, setSessionId, transition } from './core/tasks.ts';
+import { parseBrief, validateBrief } from './core/brief.ts';
+import { createWorktree } from './core/worktree.ts';
+import {
+  buildAgentArgs,
+  buildAgentPrompt,
+  buildAuditArgs,
+  buildResumeArgs,
+} from './core/launcher.ts';
+import { spawnDetached, waitForSessionId } from './core/runner.ts';
+import { buildAuditPrompt, extractResult, parseVerdict } from './core/audit.ts';
+import { mergeTask, precheckMerge } from './core/merge.ts';
+import { lastAudit, recordAudit } from './core/audits.ts';
+import { acquireLock } from './core/lock.ts';
+import { git, gitOrThrow } from './core/git.ts';
+
+const BIN = process.env.CHORUS_CLAUDE_BIN ?? 'claude';
+const SESSION_WAIT_MS = 60_000;
+
+function die(message: string): never {
+  console.error(message);
+  process.exit(1);
+}
+
+function setup(): { repo: string; paths: Paths } {
+  const repo = findRepoRoot();
+  const paths = chorusPaths(repo);
+  ensureChorusDirs(paths);
+  return { repo, paths };
+}
+
+function taskDir(paths: Paths, id: string): string {
+  return join(paths.tasks, id);
+}
+
+function readBrief(paths: Paths, id: string) {
+  const path = join(taskDir(paths, id), 'brief.md');
+  if (!existsSync(path)) die(`missing brief: ${path}`);
+  const brief = parseBrief(readFileSync(path, 'utf8'));
+  const errors = validateBrief(brief);
+  if (errors.length > 0) die(errors.join('\n'));
+  return brief;
+}
+
+async function cmdNew(id: string | undefined): Promise<void> {
+  if (!id) die('usage: chorus new <task-id>');
+  const { repo, paths } = setup();
+  const brief = readBrief(paths, id);
+  const db = openDb(paths.db);
+  const dir = taskDir(paths, id);
+  const lock = acquireLock(join(dir, 'task.lock'));
+  try {
+    const branch = `orch/${id}`;
+    createTask(db, {
+      id,
+      branch,
+      base: brief.base,
+      allowedPaths: brief.allowedPaths,
+      testCommand: brief.testCommand,
+    });
+    const worktree = createWorktree(repo, {
+      taskId: id,
+      branch,
+      base: brief.base,
+      root: paths.root,
+    });
+    const logPath = join(dir, 'session.log');
+    const pid = spawnDetached({
+      bin: BIN,
+      args: buildAgentArgs({
+        prompt: buildAgentPrompt(brief, { id, branch }),
+        settingsPath: paths.settings,
+        outputFormat: 'stream-json',
+        testCommand: brief.testCommand,
+      }),
+      cwd: worktree.path,
+      logPath,
+    });
+    const sessionId = await waitForSessionId(logPath, SESSION_WAIT_MS);
+    if (sessionId) setSessionId(db, id, sessionId);
+    transition(db, id, 'running');
+    console.log(`started ${id} branch=${branch} pid=${pid} session=${sessionId ?? 'pending'}`);
+  } finally {
+    lock.release();
+  }
+}
+
+function cmdStatus(report: boolean): void {
+  const { paths } = setup();
+  const db = openDb(paths.db);
+  const rows = db
+    .prepare('SELECT id, status, branch, session_id FROM tasks ORDER BY id')
+    .all() as Array<{ id: string; status: string; branch: string; session_id: string | null }>;
+  if (rows.length === 0) {
+    console.log('no tasks');
+    return;
+  }
+  console.log('ID\tSTATUS\tBRANCH\tAUDIT\tSESSION');
+  for (const row of rows) {
+    const audit = lastAudit(db, row.id);
+    console.log(
+      `${row.id}\t${row.status}\t${row.branch}\t${audit?.verdict ?? '-'}\t${row.session_id ?? '-'}`,
+    );
+  }
+  if (report) {
+    for (const row of rows) {
+      const created = db
+        .prepare("SELECT ts FROM events WHERE task_id = ? AND type = 'created' ORDER BY id LIMIT 1")
+        .get(row.id) as { ts: string } | undefined;
+      const merged = db
+        .prepare(
+          "SELECT ts FROM events WHERE task_id = ? AND type = 'transition:pass->merged' ORDER BY id DESC LIMIT 1",
+        )
+        .get(row.id) as { ts: string } | undefined;
+      const human = db
+        .prepare("SELECT COUNT(*) AS n FROM events WHERE task_id = ? AND type LIKE '%needs-human'")
+        .get(row.id) as { n: number };
+      const wall =
+        created && merged
+          ? `${Math.round((Date.parse(merged.ts) - Date.parse(created.ts)) / 60000)}m`
+          : 'open';
+      console.log(`${row.id}\twall=${wall}\thuman-interventions=${human.n}`);
+    }
+  }
+}
+
+function cmdAudit(id: string | undefined): void {
+  if (!id) die('usage: chorus audit <task-id>');
+  const { paths } = setup();
+  const db = openDb(paths.db);
+  const task = getTask(db, id);
+  const worktree = join(paths.worktrees, id);
+  if (!existsSync(worktree)) die(`missing worktree: ${worktree}`);
+  const commits = Number(gitOrThrow(worktree, 'rev-list', '--count', `${task.base}..HEAD`));
+  if (commits === 0) {
+    die(`no commits on ${task.branch} yet; wait for the session to finish before auditing`);
+  }
+  if (task.status === 'running') transition(db, id, 'auditing');
+  else if (task.status !== 'auditing') die(`cannot audit a task in status ${task.status}`);
+
+  const brief = readBrief(paths, id);
+  const diff = gitOrThrow(worktree, 'diff', `${task.base}...HEAD`);
+  const resultCandidates = [join(worktree, 'result.md'), join(taskDir(paths, id), 'result.md')];
+  const resultPath = resultCandidates.find((path) => existsSync(path));
+  const testOutput = resultPath
+    ? readFileSync(resultPath, 'utf8')
+    : '(no result.md was produced)';
+
+  const run = spawnSync(BIN, buildAuditArgs({
+    prompt: buildAuditPrompt({ brief, diff, testOutput }),
+    settingsPath: paths.settings,
+  }), { cwd: worktree, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+
+  const reportPath = join(taskDir(paths, id), 'audit.md');
+  writeFileSync(reportPath, `${extractResult(run.stdout ?? '')}\n`);
+
+  const verdict = parseVerdict(run.stdout ?? '');
+  if (verdict) recordAudit(db, id, verdict, reportPath);
+  if (verdict === 'PASS') transition(db, id, 'pass');
+  else if (verdict === 'BLOCK') transition(db, id, 'blocked');
+  else transition(db, id, 'needs-human');
+  console.log(`audit ${id}: ${verdict ?? 'NO VERDICT -> needs-human'}`);
+  if (verdict === 'BLOCK' || verdict === null) process.exit(2);
+}
+
+function cmdMerge(id: string | undefined): void {
+  if (!id) die('usage: chorus merge <task-id>');
+  const { repo, paths } = setup();
+  const db = openDb(paths.db);
+  const task = getTask(db, id);
+  const worktree = join(paths.worktrees, id);
+  const audit = lastAudit(db, id);
+  const dirty = git(worktree, 'status', '--porcelain').stdout !== '';
+  const errors = precheckMerge({ status: task.status, auditVerdict: audit?.verdict ?? null, dirty });
+  if (errors.length > 0) die(errors.join('\n'));
+
+  const result = mergeTask(repo, { worktreePath: worktree, branch: task.branch, base: task.base });
+  if (result.conflicts) {
+    transition(db, id, 'needs-human');
+    die(`merge conflicts on ${id}: resolve manually, then re-run merge`);
+  }
+  transition(db, id, 'merged');
+  console.log(`merged ${id} into ${task.base}`);
+}
+
+async function cmdResume(id: string | undefined, prompt: string): Promise<void> {
+  if (!id) die('usage: chorus resume <task-id> [prompt]');
+  const { paths } = setup();
+  const db = openDb(paths.db);
+  const task = getTask(db, id);
+  const worktree = join(paths.worktrees, id);
+  if (!task.sessionId) die(`task ${id} has no session id to resume`);
+  if (task.status === 'blocked' || task.status === 'needs-human') transition(db, id, 'running');
+  const logPath = join(taskDir(paths, id), 'session.log');
+  const pid = spawnDetached({
+    bin: BIN,
+    args: buildResumeArgs({
+      sessionId: task.sessionId,
+      prompt:
+        prompt ||
+        'Continue the task: fix the blockers listed in audit.md, re-run the tests, and update result.md.',
+      settingsPath: paths.settings,
+      outputFormat: 'stream-json',
+      testCommand: task.testCommand,
+    }),
+    cwd: worktree,
+    logPath,
+  });
+  const sessionId = await waitForSessionId(logPath, SESSION_WAIT_MS);
+  console.log(`resumed ${id} pid=${pid} session=${sessionId ?? task.sessionId}`);
+}
+
+function cmdInit(): void {
+  const { repo, paths } = setup();
+  openDb(paths.db);
+  writeAgentSettings(paths);
+  ensureGitignore(repo);
+  console.log(`chorus initialized at ${paths.root}`);
+}
+
+async function main(): Promise<void> {
+  const [command, ...rest] = process.argv.slice(2);
+  switch (command) {
+    case 'init':
+      cmdInit();
+      break;
+    case 'new':
+      await cmdNew(rest[0]);
+      break;
+    case 'status':
+      cmdStatus(rest.includes('--report'));
+      break;
+    case 'audit':
+      cmdAudit(rest[0]);
+      break;
+    case 'merge':
+      cmdMerge(rest[0]);
+      break;
+    case 'resume':
+      await cmdResume(rest[0], rest.slice(1).join(' '));
+      break;
+    case 'agents': {
+      const r = spawnSync('claude', ['agents'], { stdio: 'inherit' });
+      process.exit(r.status ?? 1);
+    }
+    default:
+      die('usage: chorus <init|new|status|audit|merge|resume|agents> [args]');
+  }
+}
+
+await main();

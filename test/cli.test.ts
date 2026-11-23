@@ -1,0 +1,179 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, chmodSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts');
+
+function sh(cwd: string, ...args: string[]): string {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+function makeRepo(): string {
+  const repo = mkdtempSync(join(tmpdir(), 'orch-cli-'));
+  sh(repo, 'init', '-q', '-b', 'dev-ai');
+  sh(repo, 'config', 'user.email', 't@t.local');
+  sh(repo, 'config', 'user.name', 'tester');
+  writeFileSync(join(repo, 'a.txt'), 'base\n');
+  sh(repo, 'add', '.');
+  sh(repo, 'commit', '-qm', 'init');
+  return repo;
+}
+
+function fakeClaude(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'orch-bin-'));
+  const bin = join(dir, 'claude');
+  writeFileSync(
+    bin,
+    `#!/bin/sh
+case "$*" in
+  *"--permission-mode plan"*)
+    case "$*" in
+      *"(no result.md was produced)"*)
+        echo '{"type":"result","subtype":"success","session_id":"sess-audit","result":"VERDICT: BLOCK","total_cost_usd":0.01}'
+        ;;
+      *"diff --git"*)
+        echo '{"type":"result","subtype":"success","session_id":"sess-audit","result":"VERDICT: PASS","total_cost_usd":0.01}'
+        ;;
+      *)
+        echo '{"type":"result","subtype":"success","session_id":"sess-audit","result":"VERDICT: BLOCK","total_cost_usd":0.01}'
+        ;;
+    esac
+    ;;
+  *"--resume"*)
+    echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
+    ;;
+  *)
+    echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
+    ;;
+esac
+`,
+  );
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+function chorus(repo: string, bin: string, ...args: string[]) {
+  return spawnSync(process.execPath, [CLI, ...args], {
+    cwd: repo,
+    encoding: 'utf8',
+    env: { ...process.env, CHORUS_CLAUDE_BIN: bin },
+  });
+}
+
+const BRIEF = `## goal
+Add pagination
+
+## non-goals
+No UI changes
+
+## allowed paths
+- a.txt
+
+## acceptance
+a.txt contains feature
+
+## test command
+true
+
+## base
+dev-ai
+
+## deliverables
+result.md
+
+## escalate when
+contract change
+`;
+
+test('init creates the chorus directory and gitignores it', () => {
+  const repo = makeRepo();
+  const r = chorus(repo, fakeClaude(), 'init');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(existsSync(join(repo, '.chorus', 'state.db')), true);
+  assert.equal(existsSync(join(repo, '.chorus', 'agent-settings.json')), true);
+  assert.match(readFileSync(join(repo, '.gitignore'), 'utf8'), /\.chorus\//);
+});
+
+test('new launches a session and records it', () => {
+  const repo = makeRepo();
+  const bin = fakeClaude();
+  assert.equal(chorus(repo, bin, 'init').status, 0);
+  mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
+  writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
+
+  const r = chorus(repo, bin, 'new', 't1');
+  assert.equal(r.status, 0, r.stderr);
+
+  const db = join(repo, '.chorus', 'state.db');
+  const q = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(${JSON.stringify(db)});const row=db.prepare('SELECT status, session_id FROM tasks WHERE id=?').get('t1');console.log(JSON.stringify(row));`,
+    ],
+    { encoding: 'utf8' },
+  );
+  const row = JSON.parse(q.stdout.trim());
+  assert.equal(row.status, 'running');
+  assert.equal(row.session_id, 'sess-1');
+  assert.equal(existsSync(join(repo, '.chorus', 'worktrees', 't1', 'a.txt')), true);
+});
+
+test('new rejects a brief with missing fields', () => {
+  const repo = makeRepo();
+  const bin = fakeClaude();
+  assert.equal(chorus(repo, bin, 'init').status, 0);
+  mkdirSync(join(repo, '.chorus', 'tasks', 'bad'), { recursive: true });
+  writeFileSync(join(repo, '.chorus', 'tasks', 'bad', 'brief.md'), '## goal\nx\n');
+  const r = chorus(repo, bin, 'new', 'bad');
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /missing field/);
+});
+
+test('audit refuses a branch with no commits', () => {
+  const repo = makeRepo();
+  const bin = fakeClaude();
+  assert.equal(chorus(repo, bin, 'init').status, 0);
+  mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
+  writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
+  assert.equal(chorus(repo, bin, 'new', 't1').status, 0);
+
+  const r = chorus(repo, bin, 'audit', 't1');
+
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /no commits/i);
+});
+
+test('audit, status and merge carry a task to merged', () => {
+  const repo = makeRepo();
+  const bin = fakeClaude();
+  assert.equal(chorus(repo, bin, 'init').status, 0);
+  mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
+  writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
+  assert.equal(chorus(repo, bin, 'new', 't1').status, 0);
+
+  const wt = join(repo, '.chorus', 'worktrees', 't1');
+  writeFileSync(join(wt, 'a.txt'), 'base\nfeature\n');
+  writeFileSync(join(wt, 'result.md'), 'done\nTests: pass\n');
+  sh(wt, 'add', '.');
+  sh(wt, 'commit', '-qm', 'feat: pagination');
+
+  const audit = chorus(repo, bin, 'audit', 't1');
+  assert.equal(audit.status, 0, audit.stderr);
+  assert.equal(existsSync(join(repo, '.chorus', 'tasks', 't1', 'audit.md')), true);
+
+  const status = chorus(repo, bin, 'status');
+  assert.match(status.stdout, /t1/);
+  assert.match(status.stdout, /pass/);
+
+  const merge = chorus(repo, bin, 'merge', 't1');
+  assert.equal(merge.status, 0, merge.stderr);
+  assert.match(readFileSync(join(repo, 'a.txt'), 'utf8'), /feature/);
+  const statusAfter = chorus(repo, bin, 'status');
+  assert.match(statusAfter.stdout, /merged/);
+});
