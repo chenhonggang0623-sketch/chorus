@@ -1,0 +1,93 @@
+# chorus
+
+轻量并行开发编排器。一个任务一个 git worktree，一个任务一个 Claude Code 会话；需求分析、方案、开发、自测都在会话内完成；全部完成后由一个只读审计会话统一审计，人工只负责拆任务、解冲突和 blocker 决策。
+
+不提供控制面、数据库服务、组织架构、预算系统或可视化 DAG。状态存在仓库内的 SQLite 文件里。
+
+## 前置条件
+
+- Claude Code CLI（`claude`，验证过 2.1.330）
+- Node.js 24+（原生运行 `.ts`，`node:sqlite` 内置）
+- git 2.x
+- 目标仓库已初始化并至少有一个提交
+
+## 快速开始
+
+在目标仓库根目录执行：
+
+```bash
+node /path/to/ALL-IN-ONE/src/cli.ts init
+```
+
+`init` 会创建 `.chorus/`（并写入 `.gitignore`）、初始化 `state.db`、生成 `agent-settings.json`（权限白名单/黑名单 + Stop hook）。
+
+为每个任务准备 brief：
+
+```bash
+mkdir -p .chorus/tasks/t1
+cp /path/to/ALL-IN-ONE/src/templates/brief.md .chorus/tasks/t1/brief.md
+$EDITOR .chorus/tasks/t1/brief.md
+```
+
+然后：
+
+```bash
+node src/cli.ts new t1        # 建 worktree + 启动后台会话
+node src/cli.ts status        # 看板
+node src/cli.ts audit t1      # 只读审计，写 audit.md
+node src/cli.ts merge t1      # 审计 PASS 后本地 --no-ff 合并
+node src/cli.ts resume t1     # 审计 BLOCK 后回原会话返工
+```
+
+并发建议 2-3 个任务。订阅额度是共享窗口，开太多会话互相挤。
+
+## 端到端演练
+
+在普通终端（不要在 agent 会话里）运行：
+
+```bash
+./scripts/e2e.sh
+```
+
+脚本在 `/tmp/chorus-e2e` 建临时仓库，跑完 new → audit → merge 全流程。
+
+## 目录布局
+
+```
+.chorus/
+  state.db                  SQLite（tasks / events / audits）
+  agent-settings.json       会话权限与 hook
+  tasks/<id>/
+    brief.md                你手写的任务书
+    result.md               会话交付：改动摘要 + 测试证据
+    audit.md                审计报告
+    progress.md             Stop hook 追加的进度
+    session.log             会话输出（stream-json）
+    task.lock               防双开
+  worktrees/<id>/           每个任务的 git worktree
+```
+
+## 状态机
+
+`queued → running → auditing → pass|blocked → merged`，任何阶段可转 `needs-human`。
+事件只追加到 `events` 表；`status --report` 输出墙钟与人工介入次数。
+
+## 安全契约
+
+- 会话以 `--permission-mode acceptEdits` 运行，权限提示一律拒绝（`--permission-prompts none`）。
+- 允许：Edit / Write / Read / Glob / Grep / `git status|diff|log|add|commit`。
+- 禁止：`git push`、`git reset --hard`、`rm -rf`。
+- brief 的 allowed paths 是白名单；审计会检查越界改动。
+- v0.1 不推送任何东西；何时推给 CI 由你决定。
+
+## 已知限制
+
+- `node:sqlite` 仍标记 experimental；若 API 变动，回退 `better-sqlite3` 只需改 `src/core/db.ts`。
+- 审计与开发默认同模型，盲区同源。
+- `claude --bg` 在未信任目录会被拒绝，因此后台会话走后台 `claude -p`。
+- 从 Claude Code 桌面 App 的 Bash 工具里启动 chorus，会话会报 `Not logged in`：macOS 把 node 子进程的 keychain 归因到宿主进程，拿不到凭据。请在普通终端运行 chorus 命令；同一个命令在终端里正常。
+- 审计使用 plan 模式只读运行；若模型未按要求输出首行 `VERDICT: PASS|BLOCK`，任务转 `needs-human`。
+
+## 路线
+
+v0.2：同一核心库上加 HTTP 层与 Web 看板（TypeScript，Fastify/Hono + React）。

@@ -1,0 +1,17 @@
+{
+  "name": "chorus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "chorus": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "chorus": "node src/cli.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  }
+}

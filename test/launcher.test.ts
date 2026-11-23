@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildAgentArgs,
+  buildResumeArgs,
+  buildAuditArgs,
+  buildAgentPrompt,
+} from '../src/core/launcher.ts';
+import type { Brief } from '../src/core/brief.ts';
+
+const brief: Brief = {
+  goal: 'Add pagination',
+  nonGoals: 'No UI changes',
+  allowedPaths: ['src/main/java/user/**'],
+  acceptance: 'page=2 returns 10 items',
+  testCommand: 'mvn -pl user test',
+  base: 'dev-ai',
+  deliverables: 'result.md',
+  escalateWhen: 'API contract change needed',
+};
+
+const valueOf = (args: string[], flag: string): string => {
+  const i = args.indexOf(flag);
+  assert.notEqual(i, -1, `missing flag ${flag}`);
+  return args[i + 1];
+};
+
+test('buildAgentArgs puts the prompt first and enables headless JSON', () => {
+  const args = buildAgentArgs({ prompt: 'do it', settingsPath: '/tmp/s.json' });
+  assert.equal(args[0], '-p');
+  assert.equal(args[1], 'do it');
+  assert.equal(valueOf(args, '--permission-mode'), 'acceptEdits');
+  assert.equal(valueOf(args, '--permission-prompts'), 'none');
+  assert.equal(valueOf(args, '--output-format'), 'json');
+  assert.equal(valueOf(args, '--settings'), '/tmp/s.json');
+});
+
+test('buildAgentArgs allows edits and commits but denies push and hard reset', () => {
+  const args = buildAgentArgs({ prompt: 'x', settingsPath: '/tmp/s.json' });
+  const allowed = valueOf(args, '--allowedTools');
+  const denied = valueOf(args, '--disallowedTools');
+  assert.match(allowed, /Edit/);
+  assert.match(allowed, /Bash\(git commit \*\)/);
+  assert.match(denied, /Bash\(git push \*\)/);
+  assert.match(denied, /Bash\(git reset --hard \*\)/);
+});
+
+test('buildResumeArgs resumes the stored session and puts the prompt first', () => {
+  const args = buildResumeArgs({
+    sessionId: 'abc-123',
+    prompt: 'fix the blocker',
+    settingsPath: '/tmp/s.json',
+  });
+  assert.deepEqual(args.slice(0, 4), ['--resume', 'abc-123', '-p', 'fix the blocker']);
+  assert.equal(valueOf(args, '--permission-mode'), 'acceptEdits');
+});
+
+test('buildAgentArgs can emit a stream-json log for background sessions', () => {
+  const args = buildAgentArgs({
+    prompt: 'x',
+    settingsPath: '/tmp/s.json',
+    outputFormat: 'stream-json',
+  });
+  assert.equal(valueOf(args, '--output-format'), 'stream-json');
+  assert.ok(args.includes('--verbose'), 'stream-json requires --verbose in print mode');
+});
+
+test('buildAgentArgs allows the task test command', () => {
+  const args = buildAgentArgs({
+    prompt: 'x',
+    settingsPath: '/tmp/s.json',
+    testCommand: 'grep -q feature a.txt',
+  });
+  assert.match(valueOf(args, '--allowedTools'), /Bash\(grep -q feature a\.txt\)/);
+});
+
+test('buildAuditArgs runs read-only plan mode', () => {
+  const args = buildAuditArgs({ prompt: 'audit', settingsPath: '/tmp/s.json' });
+  assert.equal(args[0], '-p');
+  assert.equal(args[1], 'audit');
+  assert.equal(valueOf(args, '--permission-mode'), 'plan');
+  assert.equal(valueOf(args, '--output-format'), 'json');
+});
+
+test('buildAgentPrompt carries the brief, the whitelist and the contract', () => {
+  const prompt = buildAgentPrompt(brief, { id: 't1', branch: 'orch/t1' });
+  assert.match(prompt, /t1/);
+  assert.match(prompt, /orch\/t1/);
+  assert.match(prompt, /src\/main\/java\/user\/\*\*/);
+  assert.match(prompt, /result\.md/);
+  assert.match(prompt, /git push/);
+  assert.match(prompt, /API contract change needed/);
+});

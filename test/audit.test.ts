@@ -1,0 +1,48 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildAuditPrompt, parseVerdict, extractResult } from '../src/core/audit.ts';
+import type { Brief } from '../src/core/brief.ts';
+
+const brief: Brief = {
+  goal: 'Add pagination',
+  nonGoals: '',
+  allowedPaths: ['src/user/**'],
+  acceptance: 'page=2 returns 10 items',
+  testCommand: 'mvn -pl user test',
+  base: 'dev-ai',
+  deliverables: 'result.md',
+  escalateWhen: 'contract change',
+};
+
+test('parseVerdict reads a plain-text verdict', () => {
+  assert.equal(parseVerdict('VERDICT: PASS\nall good'), 'PASS');
+  assert.equal(parseVerdict('some notes\nVERDICT: BLOCK\nfix the race'), 'BLOCK');
+});
+
+test('parseVerdict reads a verdict inside the JSON envelope', () => {
+  const stdout = `{"type":"result","result":"VERDICT: BLOCK\\nmissing test for empty page"}`;
+  assert.equal(parseVerdict(stdout), 'BLOCK');
+});
+
+test('parseVerdict returns null when no verdict exists', () => {
+  assert.equal(parseVerdict('looks fine to me'), null);
+  assert.equal(parseVerdict('VERDICT: MAYBE'), null);
+});
+
+test('buildAuditPrompt includes the brief, the diff and the test output', () => {
+  const prompt = buildAuditPrompt({
+    brief,
+    diff: 'diff --git a/x b/x',
+    testOutput: 'Tests run: 3, Failures: 0',
+  });
+  assert.match(prompt, /page=2 returns 10 items/);
+  assert.match(prompt, /diff --git a\/x b\/x/);
+  assert.match(prompt, /Tests run: 3, Failures: 0/);
+  assert.match(prompt, /VERDICT: PASS\|BLOCK/);
+  assert.match(prompt, /result\.md is the expected deliverable/);
+});
+
+test('extractResult unwraps the JSON envelope', () => {
+  assert.equal(extractResult('{"type":"result","result":"hello"}'), 'hello');
+  assert.equal(extractResult('plain text'), 'plain text');
+});
