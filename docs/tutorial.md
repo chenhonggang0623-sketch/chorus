@@ -1,0 +1,319 @@
+# Chorus 使用教程
+
+从零开始，用 Chorus 在一个真实仓库里并行跑 3 个任务，并在最后做一次只读审计。
+
+## 0. 心智模型
+
+Chorus 只有三层：
+
+```
+你的仓库（main / dev-ai 等基线分支）
+├── .chorus/                    工具状态，gitignored
+│   ├── state.db                SQLite：tasks / events / audits
+│   ├── tasks/<id>/brief.md     你写的任务书（八字段）
+│   ├── tasks/<id>/result.md    会话交付的改动摘要 + 测试证据
+│   ├── tasks/<id>/audit.md     审计报告（首行 VERDICT）
+│   └── worktrees/<id>/         每个任务独立的 git worktree
+└── 每个任务一个后台 Claude 会话：分析 → 方案 → 开发 → 自测 → 提交
+```
+
+状态机：
+
+```
+queued → running → auditing → pass → merged
+                  ↘ blocked → running（resume 返工）
+任意阶段 → needs-human（人工决策）
+```
+
+没有服务端、没有调度器、没有数据库进程。所有状态在一个 SQLite 文件里，所有隔离靠 git worktree。
+
+## 1. 准备
+
+要求：
+
+- Node.js 24+（`node --version`；Chorus 直接运行 `.ts`，不需要构建）
+- Claude Code CLI（`claude --version`，验证过 2.1.330）
+- git 2.x
+- 一个已初始化、至少有一个提交的 git 仓库
+
+克隆并冒烟：
+
+```bash
+git clone https://github.com/<you>/chorus.git
+cd chorus
+npm install
+./scripts/e2e.sh
+```
+
+`e2e.sh` 会在 `/tmp/chorus-e2e` 建一个临时仓库，跑完整链路：起会话 → 提交 → 审计 → 合并。看到 `VERDICT: PASS` 和 `merged t1 into dev-ai` 就说明环境正常。
+
+**必须在普通终端运行。** 从 Claude Code 桌面 App 的 Bash 工具里启动时，会话会报 `Not logged in`：macOS 把 node 子进程的 keychain 访问归因到宿主进程，拿不到凭据。同一个命令在终端里正常。
+
+## 2. 在你的仓库里初始化
+
+```bash
+cd /path/to/your-repo
+node /path/to/chorus/src/cli.ts init
+```
+
+`init` 做四件事，且可重复执行：
+
+1. 创建 `.chorus/{tasks,worktrees}` 和 `state.db`
+2. 生成 `.chorus/agent-settings.json`：会话权限 allow/deny + Stop hook
+3. 把 `.chorus/` 写进仓库的 `.gitignore`
+4. 不碰你现有的 `.claude/` 配置
+
+建议加个 alias：
+
+```bash
+alias chorus="node /path/to/chorus/src/cli.ts"
+```
+
+后文都用 `chorus` 代指。
+
+## 3. 写第一份 brief
+
+任务边界由你手工定。Chorus 不自动拆任务——这是设计决定，不是缺失。
+
+```bash
+mkdir -p .chorus/tasks/user-pagination
+$EDITOR .chorus/tasks/user-pagination/brief.md
+```
+
+模板在 `src/templates/brief.md`。八个字段，缺一个 `new` 就拒绝启动：
+
+```markdown
+# user-pagination
+
+## goal
+给用户列表接口加分页，默认每页 10 条。
+
+## non-goals
+不改前端；不改数据库 schema。
+
+## allowed paths
+- src/main/java/org/example/user/**
+- src/test/java/org/example/user/**
+
+## acceptance
+GET /users?page=2 返回 10 条，且 total 字段正确。
+
+## test command
+mvn -pl user-service test
+
+## base
+dev-ai
+
+## deliverables
+result.md：改动摘要、测试命令与输出、遗留问题。
+
+## escalate when
+需要改 API 契约、需要数据库迁移、或允许路径之外的改动不可避免。
+```
+
+规则：
+
+- **allowed paths 是白名单。** 会话只能改这些路径；审计会检查越界。
+- **`result.md` 不用写进白名单。** 它是交付物，固定在 worktree 根目录，审计默认豁免。
+- **test command 会自动加入会话的 Bash 允许列表**，不需要额外配置。
+- **base 是基线分支。** worktree 从这里切出，合并也回到这里。
+
+## 4. 跑第一个任务
+
+```bash
+chorus new user-pagination
+# started user-pagination branch=orch/user-pagination pid=12345 session=4c04...
+```
+
+`new` 依次做：
+
+1. 校验 brief 八字段与路径白名单
+2. 从 `base` 建分支 `orch/<id>` 和 worktree `.chorus/worktrees/<id>`
+3. 后台启动 `claude -p`（headless、acceptEdits、权限提示一律拒绝）
+4. 等最多 60 秒抓取 session id 写入数据库，状态转 `running`
+5. 立即返回。会话继续在后台跑
+
+看板：
+
+```bash
+chorus status
+# ID               STATUS   BRANCH               AUDIT   SESSION
+# user-pagination  running  orch/user-pagination -       4c04...
+```
+
+会话结束后，worktree 里会有提交，根目录有 `result.md`。用 `git -C .chorus/worktrees/user-pagination log --oneline` 观察进度；Stop hook 会往 `.chorus/tasks/<id>/progress.md` 追加每次停车的分支、HEAD 和脏状态。
+
+## 5. 审计
+
+```bash
+chorus audit user-pagination
+# audit user-pagination: PASS
+```
+
+`audit` 做：
+
+1. 守卫：分支上必须已有提交，否则直接拒绝（避免审空 diff）
+2. 状态 `running → auditing`
+3. 在 worktree 里以 **plan 模式（只读）** 起一个全新会话
+4. 输入：brief、`git diff <base>...HEAD`、worktree 根的 `result.md`
+5. 输出写 `.chorus/tasks/<id>/audit.md`，首行必须是 `VERDICT: PASS|BLOCK`
+6. `PASS → pass`，`BLOCK → blocked`（退出码 2），无 VERDICT → `needs-human`
+
+审计只读，不改代码、不跑测试。测试证据来自开发会话写进 `result.md` 的输出。
+
+## 6. 合并
+
+```bash
+chorus merge user-pagination
+# merged user-pagination into dev-ai
+```
+
+前置条件全部满足才合并：
+
+- 任务状态 `pass`
+- 最近一次审计 `PASS`
+- worktree 干净（无未提交改动）
+- 主检出当前在 `base` 分支
+
+合并动作：先在 worktree 里 `git rebase <base>`，干净后回主检出 `git merge --no-ff`。冲突时中止 rebase/merge，状态转 `needs-human`，**不会**自动推送任何东西。
+
+合并后 worktree 和分支都保留，方便复查。清理是手动的：
+
+```bash
+git worktree remove .chorus/worktrees/user-pagination
+git branch -d orch/user-pagination
+```
+
+## 7. 并行跑 3 个任务
+
+拆任务的唯一硬规则：**任意两个任务的 allowed paths 不相交。** 共享文件（路由表、类型定义、schema、migration）的任务串行做。
+
+```bash
+mkdir -p .chorus/tasks/{user-pagination,order-export,audit-log}
+# 分别写好三份 brief.md，确认路径不重叠
+
+chorus new user-pagination
+chorus new order-export
+chorus new audit-log
+
+chorus status
+```
+
+建议同时 2-3 个。原因：Claude 订阅额度是共享滚动窗口，会话开太多互相挤；而且真实吞吐上限是你能审多少 diff，不是能开多少会话。
+
+三个都结束后：
+
+```bash
+chorus audit user-pagination
+chorus audit order-export
+chorus audit audit-log
+chorus status --report
+# user-pagination  wall=18m  human-interventions=0
+# order-export     wall=22m  human-interventions=1
+# audit-log        wall=15m  human-interventions=0
+```
+
+审计会话串行跑即可，不需要并行。
+
+## 8. 审计不通过怎么办
+
+```bash
+chorus audit order-export
+# audit order-export: BLOCK
+```
+
+状态转 `blocked`。打开 `.chorus/tasks/order-export/audit.md` 读 findings（按 blocker / major / minor 分级），然后回原会话返工：
+
+```bash
+chorus resume order-export
+# resumed order-export pid=... session=...
+```
+
+`resume` 会：
+
+1. `blocked` 或 `needs-human → running`
+2. 用 `claude --resume <session-id>` 续上原会话，上下文不丢
+3. 默认指令是"修 audit.md 里的 blocker，重跑测试，更新 result.md"；也可以自定义：
+   `chorus resume order-export "只修 blocker，minor 不动"`
+
+会话再次结束后，重新 `chorus audit order-export`。
+
+返工上限由你控制，工具不设自动重试。两次仍不过，就转人工判断——这通常意味着 brief 的验收标准写含糊了。
+
+## 9. 合并冲突怎么办
+
+`chorus merge` 报冲突时，状态是 `needs-human`。处理顺序：
+
+```bash
+cd .chorus/worktrees/order-export
+git rebase dev-ai          # 解决冲突，git add 后 git rebase --continue
+# 或先看冲突范围再决定是否回退这个任务
+
+cd /path/to/your-repo
+chorus resume order-export "冲突已手工解决，重跑测试并更新 result.md"
+chorus audit order-export
+chorus merge order-export
+```
+
+冲突通常说明拆任务时文件边界没守住。把这次的教训写回下一轮 brief 的白名单。
+
+## 10. 权限与安全契约
+
+每个会话以 `--permission-mode acceptEdits --permission-prompts none` 启动：没人能回答权限弹窗，所以凡是未被允许的操作一律自动拒绝。
+
+允许：
+
+- 文件工具：Read / Write / Edit / Glob / Grep
+- git：`status`、`diff`、`log`、`add`、`commit`
+- 该任务的 test command
+
+禁止（deny 优先）：
+
+- `git push`
+- `git reset --hard`
+- `rm -rf`
+
+实际后果：会话里 `cat`、`ls` 这类命令会被拒，agent 一般会自动改用 Read/Glob。这不是故障。需要扩展时，改 `.chorus/agent-settings.json` 的 `permissions.allow`（CLI 侧列表在 `src/core/launcher.ts`，两处都改最稳）。
+
+v0.1 不推送任何分支。何时推到远端、何时让 CI 跑，由你在合并后手动决定。
+
+## 11. 常见问题
+
+**`Not logged in · Please run /login`**
+在 Claude Code 桌面 App 的 Bash 工具里启动了会话。改在普通终端跑；产品本身没有问题。
+
+**`no commits on orch/<id> yet`**
+会话还没提交就跑了 audit。等 `progress.md` 出现新的记录，或看 `chorus status` 从 `running` 变化后再审计。
+
+**`missing field: ...`**
+brief 少字段。goal、allowed paths、acceptance、test command、base、deliverables、escalate when 必填；non-goals 可留空，甚至整个标题缺失也不报错。
+
+**`task status is X, expected pass`**
+合并前置不满足。先看 `chorus status` 和 `audit.md`。
+
+**审计输出 `NO VERDICT`**
+模型没按要求首行输出 `VERDICT: PASS|BLOCK`。任务转 `needs-human`，读 `audit.md` 判断结论，必要时手工推进（resume 后重审）。
+
+**额度被限流**
+会话会中断。恢复方式：`chorus resume <id>`，或等窗口恢复后重跑。并行数降到 2。
+
+**成本参考**
+单任务真实端到端约 $0.3-0.5、3-10 分钟；5 个任务一轮约 $1.5-2.5。
+
+## 12. 每日工作流清单
+
+1. 拆任务：每个任务一份 brief，确认 allowed paths 两两不相交
+2. `chorus new <id>` × 2-3
+3. 干活期间 `chorus status` 看状态，不要盯日志
+4. 会话结束 → `chorus audit <id>`
+5. `BLOCK` → 读 `audit.md` → `chorus resume <id>` → 再审计
+6. `PASS` → `chorus merge <id>`
+7. 一轮结束 → `chorus status --report` 记录墙钟和人工介入次数
+8. 手动推送到远端，决定是否让 CI 跑
+
+## 13. 限制与下一步
+
+- 审计与开发默认同模型，盲区同源；重要任务建议人工过一遍 audit.md。
+- `node:sqlite` 仍标记 experimental；API 变动时回退 `better-sqlite3` 只改 `src/core/db.ts`。
+- 不自动拆任务、不自动合并、不自动推送——这三件事是产品边界，不是未完成项。
+- v0.2 计划：同一核心库加 HTTP 层和 Web 看板（TypeScript）。
