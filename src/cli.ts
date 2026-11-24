@@ -25,7 +25,7 @@ import {
 } from './core/launcher.ts';
 import { spawnDetached, waitForSessionId } from './core/runner.ts';
 import { buildAuditPrompt, extractResult, parseVerdict } from './core/audit.ts';
-import { mergeTask, precheckMerge } from './core/merge.ts';
+import { mergeTask, precheckMerge, type MergeResult } from './core/merge.ts';
 import { lastAudit, recordAudit } from './core/audits.ts';
 import { acquireLock } from './core/lock.ts';
 import { git, gitOrThrow } from './core/git.ts';
@@ -154,7 +154,7 @@ function cmdAudit(id: string | undefined): void {
   if (commits === 0) {
     die(`no commits on ${task.branch} yet; wait for the session to finish before auditing`);
   }
-  if (task.status === 'running') transition(db, id, 'auditing');
+  if (task.status === 'running' || task.status === 'pass') transition(db, id, 'auditing');
   else if (task.status !== 'auditing') die(`cannot audit a task in status ${task.status}`);
 
   const brief = readBrief(paths, id);
@@ -189,11 +189,16 @@ function cmdMerge(id: string | undefined): void {
   const task = getTask(db, id);
   const worktree = join(paths.worktrees, id);
   const audit = lastAudit(db, id);
-  const dirty = git(worktree, 'status', '--porcelain').stdout !== '';
+  const dirty = git(worktree, 'status', '--porcelain', '--untracked-files=no').stdout !== '';
   const errors = precheckMerge({ status: task.status, auditVerdict: audit?.verdict ?? null, dirty });
   if (errors.length > 0) die(errors.join('\n'));
 
-  const result = mergeTask(repo, { worktreePath: worktree, branch: task.branch, base: task.base });
+  let result: MergeResult;
+  try {
+    result = mergeTask(repo, { worktreePath: worktree, branch: task.branch, base: task.base });
+  } catch (err) {
+    die((err as Error).message);
+  }
   if (result.conflicts) {
     transition(db, id, 'needs-human');
     die(`merge conflicts on ${id}: resolve manually, then re-run merge`);

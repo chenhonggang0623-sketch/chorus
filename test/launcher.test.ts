@@ -99,5 +99,6 @@ test('buildAgentPrompt carries the brief, the whitelist and the contract', () =>
   assert.match(prompt, /src\/main\/java\/user\/\*\*/);
   assert.match(prompt, /result\.md/);
   assert.match(prompt, /git push/);
+  assert.match(prompt, /Never commit result\.md/);
   assert.match(prompt, /API contract change needed/);
 });

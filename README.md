@@ -89,6 +89,9 @@ node src/cli.ts resume t1     # 审计 BLOCK 后回原会话返工
 ## 安全契约
 
 - deny（任何模式下都拦）：`git push`、`git reset --hard`、`rm -rf`。
+- 会话只提交改动的源码与配置文件；`result.md` 等产物一律不提交（prompt 合同明确禁止 `git add` 产物）。
+- `merge` 拒绝已提交 `result.md` 的分支；rebase 前会把 untracked 产物挪开、结束后还原。
+- 任务通过（`pass`）后可重新审计；合并冲突（`needs-human`）解决后可直接重跑 `merge`。
 - bypass 模式不防提示注入，只在可信仓库、本机或隔离环境使用。Claude Code 文档原文："`bypassPermissions` offers no protection against prompt injection or unintended actions."
 - brief 的 allowed paths 是白名单；审计会检查越界改动。
 - v0.1 不推送任何东西；何时推给 CI 由你决定。

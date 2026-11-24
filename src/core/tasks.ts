@@ -34,8 +34,8 @@ const TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
   running: ['auditing', 'needs-human'],
   auditing: ['pass', 'blocked', 'needs-human'],
   blocked: ['running', 'needs-human'],
-  pass: ['merged', 'needs-human'],
-  'needs-human': ['running'],
+  pass: ['merged', 'needs-human', 'auditing'],
+  'needs-human': ['running', 'merged'],
   merged: [],
 };
 

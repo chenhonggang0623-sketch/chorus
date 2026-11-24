@@ -45,6 +45,8 @@ test('canTransition follows the state machine', () => {
   assert.equal(canTransition('auditing', 'blocked'), true);
   assert.equal(canTransition('blocked', 'running'), true);
   assert.equal(canTransition('pass', 'needs-human'), true);
+  assert.equal(canTransition('pass', 'auditing'), true);
+  assert.equal(canTransition('needs-human', 'merged'), true);
   assert.equal(canTransition('merged', 'running'), false);
 });
 

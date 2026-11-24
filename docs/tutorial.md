@@ -162,6 +162,8 @@ chorus audit user-pagination
 
 审计只读，不改代码、不跑测试。测试证据来自开发会话写进 `result.md` 的输出。
 
+已 `pass` 的任务可以再次审计（分支改动后重审）；审计结论不绑定 commit，分支改了就重跑一次。
+
 ## 6. 合并
 
 ```bash
@@ -177,6 +179,8 @@ chorus merge user-pagination
 - 主检出当前在 `base` 分支
 
 合并动作：先在 worktree 里 `git rebase <base>`，干净后回主检出 `git merge --no-ff`。冲突时中止 rebase/merge，状态转 `needs-human`，**不会**自动推送任何东西。
+
+提交规则：会话只提交改动的源码与配置文件。`result.md` 是产物，留在 worktree 根目录且不提交；`merge` 会拒绝已提交 `result.md` 的分支，提示用 `git rm --cached result.md` 清理后重新审计。rebase 期间 untracked 的产物会自动挪开、结束后还原。
 
 合并后 worktree 和分支都保留，方便复查。清理是手动的：
 
@@ -243,7 +247,7 @@ chorus resume order-export
 
 ## 9. 合并冲突怎么办
 
-`chorus merge` 报冲突时，状态是 `needs-human`。处理顺序：
+`chorus merge` 报冲突时，状态是 `needs-human`。解决后不需要绕回 `pass`：直接重跑 `chorus merge` 即可（守卫仍要求最近一次审计 `PASS`）。处理顺序：
 
 ```bash
 cd .chorus/worktrees/order-export

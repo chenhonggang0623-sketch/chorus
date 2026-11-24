@@ -138,7 +138,8 @@ ${brief.escalateWhen}
 ## Contract
 - Work only inside this worktree, and only within the allowed paths above.
 - Run the test command yourself and paste the evidence into result.md.
-- Commit your work on the current branch with a clear message.
+- Commit only the source and config files you changed, with a clear message.
+- Never commit result.md or any other artifact. Write result.md in the worktree root and leave it untracked; never stage it with git add.
 - Never run git push, git reset --hard, or rm -rf.
 - If the escalate condition happens, stop and write result.md with a BLOCKED section stating what a human must decide.
 - Finish by writing result.md: summary of changes, tests run with their output, open questions.
