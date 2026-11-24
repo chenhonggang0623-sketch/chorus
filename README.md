@@ -21,7 +21,7 @@
 node /path/to/chorus/src/cli.ts init
 ```
 
-`init` 会创建 `.chorus/`（并写入 `.gitignore`）、初始化 `state.db`、生成 `agent-settings.json`（权限白名单/黑名单 + Stop hook）和 `config.json`（`permissionMode` 与 worktree 复制清单）。
+`init` 会创建 `.chorus/`（并写入 `.gitignore`）、初始化 `state.db`、生成 `agent-settings.json`（权限白名单/黑名单 + Stop hook）和 `config.json`（`permissionMode`、模型/思考程度与 worktree 复制清单）。
 
 为每个任务准备 brief：
 
@@ -83,6 +83,24 @@ node src/cli.ts resume t1     # 审计 BLOCK 后回原会话返工
 ```
 
 `.claude/worktrees` 与 `.git` 永远不复制。项目级 skills、本地 settings、项目 MCP 因此与主检出行为一致。
+
+## 模型与思考程度
+
+`.chorus/config.json` 可以指定会话用的模型与思考程度，开发会话和审计会话分开配：
+
+```json
+{
+  "permissionMode": "bypassPermissions",
+  "model": "group/ocg",
+  "effort": "high",
+  "auditEffort": "xhigh",
+  "copyToWorktree": [".claude", "CLAUDE.md", ".mcp.json"]
+}
+```
+
+- `model` 原样传给 `claude --model`，取值由你的模型路由决定（上面示例是 magpie 的模型组引用）。留空则用 CLI 默认模型。
+- `effort` 用于开发会话、`resume`；`auditEffort` 用于审计会话。合法值：`low`、`medium`、`high`、`xhigh`、`max`。留空则不传 `--effort`。
+- 非法值会被忽略并退回 CLI 默认，不会让任务启动失败。
 
 `permissionMode` 默认 `bypassPermissions`：headless 会话没人能回答权限弹窗，bypass 让 MCP/插件工具与真实交互式使用一致。deny 规则仍然生效——`git push`、`git reset --hard`、`rm -rf` 照样被拦（Claude Code 文档："a deny rule that matches the command blocks it"）。改成 `acceptEdits` 可恢复保守模式。
 

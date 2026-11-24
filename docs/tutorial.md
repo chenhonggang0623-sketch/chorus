@@ -279,11 +279,24 @@ Chorus 的会话就是普通 `claude -p`，默认继承你真实使用 Claude Co
 ```json
 {
   "permissionMode": "bypassPermissions",
+  "model": "group/ocg",
+  "effort": "high",
+  "auditEffort": "xhigh",
   "copyToWorktree": [".claude", "CLAUDE.md", ".mcp.json", ".env*", "config/local.yaml"]
 }
 ```
 
 支持 `*` 通配；目录递归复制。
+
+### 模型与思考程度
+
+`model`、`effort`、`auditEffort` 是可选字段：
+
+- `model` 原样传给 `claude --model`。取值取决于你的模型路由（示例 `group/ocg` 是模型路由器的一个组引用）。不填用 CLI 默认模型。
+- `effort` 用于开发会话和 `resume`，`auditEffort` 用于审计会话；不填就不传 `--effort`。合法值：`low`、`medium`、`high`、`xhigh`、`max`。
+- 写错的值会被忽略并退回 CLI 默认，不会让任务启动失败。
+
+实测参考：把审计设成比开发高一档（`high` / `xhigh`）是合理起点。审计是判断步骤，值得花思考；开发会话迭代次数多，档位过高会明显拖慢墙钟。
 
 ## 11. 权限与安全契约
 

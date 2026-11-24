@@ -42,6 +42,11 @@ test('buildAuditPrompt includes the brief, the diff and the test output', () => 
   assert.match(prompt, /result\.md is the expected deliverable/);
 });
 
+test('buildAuditPrompt names the base branch so the auditor does not guess', () => {
+  const prompt = buildAuditPrompt({ brief, diff: 'diff', testOutput: 'ok' });
+  assert.match(prompt, /base branch: dev-ai/);
+});
+
 test('extractResult unwraps the JSON envelope', () => {
   assert.equal(extractResult('{"type":"result","result":"hello"}'), 'hello');
   assert.equal(extractResult('plain text'), 'plain text');

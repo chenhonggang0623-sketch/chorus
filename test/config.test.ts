@@ -39,6 +39,38 @@ test('writeRepoConfigIfMissing keeps an existing file', () => {
   assert.deepEqual(config.copyToWorktree, []);
 });
 
+test('loadRepoConfig reads the model and the two effort levels', () => {
+  const repo = tmpRepo();
+  const paths = chorusPaths(repo);
+  writeFileSync(
+    join(repo, '.chorus', 'config.json'),
+    JSON.stringify({
+      permissionMode: 'bypassPermissions',
+      model: 'group/ocg',
+      effort: 'high',
+      auditEffort: 'xhigh',
+      copyToWorktree: [],
+    }),
+  );
+  const config = loadRepoConfig(paths);
+  assert.equal(config.model, 'group/ocg');
+  assert.equal(config.effort, 'high');
+  assert.equal(config.auditEffort, 'xhigh');
+});
+
+test('loadRepoConfig drops an unknown effort and a blank model', () => {
+  const repo = tmpRepo();
+  const paths = chorusPaths(repo);
+  writeFileSync(
+    join(repo, '.chorus', 'config.json'),
+    JSON.stringify({ model: '   ', effort: 'extreme', auditEffort: 'max', copyToWorktree: [] }),
+  );
+  const config = loadRepoConfig(paths);
+  assert.equal(config.model, undefined);
+  assert.equal(config.effort, undefined);
+  assert.equal(config.auditEffort, 'max');
+});
+
 test('copyRepoFiles copies .claude and CLAUDE.md but not .claude/worktrees', () => {
   const repo = tmpRepo();
   const dest = mkdtempSync(join(tmpdir(), 'chorus-wt-'));

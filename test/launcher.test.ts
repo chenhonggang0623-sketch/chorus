@@ -84,6 +84,46 @@ test('buildAgentArgs can run in bypassPermissions for parity', () => {
   assert.match(valueOf(args, '--disallowedTools'), /Bash\(git push \*\)/);
 });
 
+test('buildAgentArgs passes the configured model and effort', () => {
+  const args = buildAgentArgs({
+    prompt: 'x',
+    settingsPath: '/tmp/s.json',
+    model: 'group/ocg',
+    effort: 'high',
+  });
+  assert.equal(valueOf(args, '--model'), 'group/ocg');
+  assert.equal(valueOf(args, '--effort'), 'high');
+});
+
+test('buildAgentArgs omits model flags when none is configured', () => {
+  const args = buildAgentArgs({ prompt: 'x', settingsPath: '/tmp/s.json' });
+  assert.equal(args.includes('--model'), false);
+  assert.equal(args.includes('--effort'), false);
+});
+
+test('buildResumeArgs keeps the configured model', () => {
+  const args = buildResumeArgs({
+    sessionId: 'abc-123',
+    prompt: 'fix',
+    settingsPath: '/tmp/s.json',
+    model: 'group/ocg',
+    effort: 'medium',
+  });
+  assert.equal(valueOf(args, '--model'), 'group/ocg');
+  assert.equal(valueOf(args, '--effort'), 'medium');
+});
+
+test('buildAuditArgs uses its own audit effort', () => {
+  const args = buildAuditArgs({
+    prompt: 'audit',
+    settingsPath: '/tmp/s.json',
+    model: 'group/ocg',
+    auditEffort: 'xhigh',
+  });
+  assert.equal(valueOf(args, '--model'), 'group/ocg');
+  assert.equal(valueOf(args, '--effort'), 'xhigh');
+});
+
 test('buildAuditArgs runs read-only plan mode', () => {
   const args = buildAuditArgs({ prompt: 'audit', settingsPath: '/tmp/s.json' });
   assert.equal(args[0], '-p');

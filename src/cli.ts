@@ -91,6 +91,8 @@ async function cmdNew(id: string | undefined): Promise<void> {
         outputFormat: 'stream-json',
         testCommand: brief.testCommand,
         permissionMode: config.permissionMode,
+        model: config.model,
+        effort: config.effort,
       }),
       cwd: worktree.path,
       logPath,
@@ -154,7 +156,9 @@ function cmdAudit(id: string | undefined): void {
   if (commits === 0) {
     die(`no commits on ${task.branch} yet; wait for the session to finish before auditing`);
   }
-  if (task.status === 'running' || task.status === 'pass') transition(db, id, 'auditing');
+  if (task.status === 'running' || task.status === 'pass' || task.status === 'needs-human') {
+    transition(db, id, 'auditing');
+  }
   else if (task.status !== 'auditing') die(`cannot audit a task in status ${task.status}`);
 
   const brief = readBrief(paths, id);
@@ -165,9 +169,12 @@ function cmdAudit(id: string | undefined): void {
     ? readFileSync(resultPath, 'utf8')
     : '(no result.md was produced)';
 
+  const config = loadRepoConfig(paths);
   const run = spawnSync(BIN, buildAuditArgs({
     prompt: buildAuditPrompt({ brief, diff, testOutput }),
     settingsPath: paths.settings,
+    model: config.model,
+    auditEffort: config.auditEffort,
   }), { cwd: worktree, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 
   const reportPath = join(taskDir(paths, id), 'audit.md');
@@ -228,6 +235,8 @@ async function cmdResume(id: string | undefined, prompt: string): Promise<void> 
       outputFormat: 'stream-json',
       testCommand: task.testCommand,
       permissionMode: config.permissionMode,
+      model: config.model,
+      effort: config.effort,
     }),
     cwd: worktree,
     logPath,
