@@ -8,6 +8,7 @@ export function buildAuditPrompt(input: { brief: Brief; diff: string; testOutput
 - goal: ${brief.goal}
 - non-goals: ${brief.nonGoals || '(none stated)'}
 - allowed paths: ${brief.allowedPaths.join(', ')}
+- base branch: ${brief.base}
 - acceptance: ${brief.acceptance}
 - deliverables: ${brief.deliverables}
 - escalate when: ${brief.escalateWhen}
@@ -25,6 +26,7 @@ ${testOutput}
 ## Rules
 - Read-only: do not modify files, do not run tests.
 - result.md is the expected deliverable and is written at the worktree root; it does not count as an out-of-whitelist change.
+- The base branch is the one named in the brief. It may not be "master" or "main"; do not guess.
 - Check: acceptance met, no files touched outside the allowed paths (result.md excepted), tests actually cover the change, no obvious defect.
 - First line of your answer must be exactly one of: VERDICT: PASS|BLOCK
 - After the verdict line, list findings by severity (blocker, major, minor), each with file and line.

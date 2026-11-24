@@ -26,11 +26,20 @@ const AUDIT_TOOLS = [
 
 export type PermissionMode = 'acceptEdits' | 'bypassPermissions';
 
+function modelFlags(input: { model?: string; effort?: string }): string[] {
+  return [
+    ...(input.model ? ['--model', input.model] : []),
+    ...(input.effort ? ['--effort', input.effort] : []),
+  ];
+}
+
 function commonFlags(
   settingsPath: string,
   outputFormat: string,
   testCommand: string | undefined,
   permissionMode: PermissionMode,
+  model?: string,
+  effort?: string,
 ): string[] {
   const allowed = testCommand ? `${ALLOWED_TOOLS},Bash(${testCommand})` : ALLOWED_TOOLS;
   return [
@@ -43,6 +52,7 @@ function commonFlags(
     ...(outputFormat === 'stream-json' ? ['--verbose'] : []),
     '--settings',
     settingsPath,
+    ...modelFlags({ model, effort }),
     '--allowedTools',
     allowed,
     '--disallowedTools',
@@ -56,6 +66,8 @@ export function buildAgentArgs(input: {
   outputFormat?: 'json' | 'stream-json';
   testCommand?: string;
   permissionMode?: PermissionMode;
+  model?: string;
+  effort?: string;
 }): string[] {
   return [
     '-p',
@@ -65,6 +77,8 @@ export function buildAgentArgs(input: {
       input.outputFormat ?? 'json',
       input.testCommand,
       input.permissionMode ?? 'acceptEdits',
+      input.model,
+      input.effort,
     ),
   ];
 }
@@ -76,6 +90,8 @@ export function buildResumeArgs(input: {
   outputFormat?: 'json' | 'stream-json';
   testCommand?: string;
   permissionMode?: PermissionMode;
+  model?: string;
+  effort?: string;
 }): string[] {
   return [
     '--resume',
@@ -87,11 +103,18 @@ export function buildResumeArgs(input: {
       input.outputFormat ?? 'json',
       input.testCommand,
       input.permissionMode ?? 'acceptEdits',
+      input.model,
+      input.effort,
     ),
   ];
 }
 
-export function buildAuditArgs(input: { prompt: string; settingsPath: string }): string[] {
+export function buildAuditArgs(input: {
+  prompt: string;
+  settingsPath: string;
+  model?: string;
+  auditEffort?: string;
+}): string[] {
   return [
     '-p',
     input.prompt,
@@ -103,6 +126,7 @@ export function buildAuditArgs(input: { prompt: string; settingsPath: string }):
     'json',
     '--settings',
     input.settingsPath,
+    ...modelFlags({ model: input.model, effort: input.auditEffort }),
     '--allowedTools',
     AUDIT_TOOLS,
   ];

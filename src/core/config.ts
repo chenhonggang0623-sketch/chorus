@@ -20,9 +20,27 @@ export interface Paths {
   settings: string;
 }
 
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
 export interface RepoConfig {
   permissionMode: 'acceptEdits' | 'bypassPermissions';
+  /** Model passed to every session as `--model`; unset keeps the CLI default. */
+  model?: string;
+  /** Effort for development sessions; unset keeps the CLI default. */
+  effort?: Effort;
+  /** Effort for audit sessions; unset keeps the CLI default. */
+  auditEffort?: Effort;
   copyToWorktree: string[];
+}
+
+function readEffort(value: unknown): Effort | undefined {
+  return typeof value === 'string' && (EFFORTS as string[]).includes(value) ? (value as Effort) : undefined;
+}
+
+function readModel(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
 }
 
 export const DEFAULT_CONFIG: RepoConfig = {
@@ -94,6 +112,9 @@ export function loadRepoConfig(paths: Paths): RepoConfig {
   const raw = JSON.parse(readFileSync(path, 'utf8')) as Partial<RepoConfig>;
   return {
     permissionMode: raw.permissionMode === 'acceptEdits' ? 'acceptEdits' : 'bypassPermissions',
+    model: readModel(raw.model),
+    effort: readEffort(raw.effort),
+    auditEffort: readEffort(raw.auditEffort),
     copyToWorktree: Array.isArray(raw.copyToWorktree)
       ? raw.copyToWorktree
       : [...DEFAULT_CONFIG.copyToWorktree],
