@@ -176,7 +176,7 @@ test('audit refuses a branch with no commits', () => {
   assert.match(r.stderr, /no commits/i);
 });
 
-test('audit, status and merge carry a task to merged', () => {
+test('merge refuses a branch that committed result.md', () => {
   const repo = makeRepo();
   const bin = fakeClaude();
   assert.equal(chorus(repo, bin, 'init').status, 0);
@@ -188,11 +188,35 @@ test('audit, status and merge carry a task to merged', () => {
   writeFileSync(join(wt, 'a.txt'), 'base\nfeature\n');
   writeFileSync(join(wt, 'result.md'), 'done\nTests: pass\n');
   sh(wt, 'add', '.');
+  sh(wt, 'commit', '-qm', 'feat with artifact');
+  assert.equal(chorus(repo, bin, 'audit', 't1').status, 0);
+
+  const merge = chorus(repo, bin, 'merge', 't1');
+
+  assert.notEqual(merge.status, 0);
+  assert.match(merge.stderr, /artifact/i);
+});
+
+test('audit, status and merge carry a task to merged', () => {
+  const repo = makeRepo();
+  const bin = fakeClaude();
+  assert.equal(chorus(repo, bin, 'init').status, 0);
+  mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
+  writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
+  assert.equal(chorus(repo, bin, 'new', 't1').status, 0);
+
+  const wt = join(repo, '.chorus', 'worktrees', 't1');
+  writeFileSync(join(wt, 'a.txt'), 'base\nfeature\n');
+  writeFileSync(join(wt, 'result.md'), 'done\nTests: pass\n');
+  sh(wt, 'add', 'a.txt');
   sh(wt, 'commit', '-qm', 'feat: pagination');
 
   const audit = chorus(repo, bin, 'audit', 't1');
   assert.equal(audit.status, 0, audit.stderr);
   assert.equal(existsSync(join(repo, '.chorus', 'tasks', 't1', 'audit.md')), true);
+
+  const reaudit = chorus(repo, bin, 'audit', 't1');
+  assert.equal(reaudit.status, 0, 'a passed task can be re-audited');
 
   const status = chorus(repo, bin, 'status');
   assert.match(status.stdout, /t1/);
