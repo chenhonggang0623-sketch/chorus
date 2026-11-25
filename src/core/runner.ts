@@ -1,11 +1,12 @@
-import { spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 
 export interface StreamEvent {
   type: string;
   sessionId: string | null;
   result: string | null;
   costUsd: number | null;
+  durationMs: number | null;
 }
 
 export function parseStreamEvent(line: string): StreamEvent | null {
@@ -19,6 +20,7 @@ export function parseStreamEvent(line: string): StreamEvent | null {
       sessionId: typeof obj.session_id === 'string' ? obj.session_id : null,
       result: typeof obj.result === 'string' ? obj.result : null,
       costUsd: typeof obj.total_cost_usd === 'number' ? obj.total_cost_usd : null,
+      durationMs: typeof obj.duration_ms === 'number' ? obj.duration_ms : null,
     };
   } catch {
     return null;
@@ -41,6 +43,31 @@ export function spawnDetached(input: {
   child.unref();
   closeSync(fd);
   return child.pid ?? 0;
+}
+
+/** Run the brief's test command in the worktree; returns whether it exited clean. */
+export function runTestCommand(input: {
+  cwd: string;
+  command: string;
+  logPath: string;
+  timeoutMs?: number;
+}): { ok: boolean; exitCode: number | null; tail: string } {
+  const fd = openSync(input.logPath, 'a');
+  writeFileSync(fd, `\n===== ${new Date().toISOString()} ${input.command}\n`);
+  const child = spawnSync('sh', ['-c', input.command], {
+    cwd: input.cwd,
+    stdio: ['ignore', fd, fd],
+    timeout: input.timeoutMs ?? 30 * 60 * 1000,
+    encoding: 'utf8',
+  });
+  closeSync(fd);
+  const output = existsSync(input.logPath) ? readFileSync(input.logPath, 'utf8') : '';
+  const lines = output.trimEnd().split('\n');
+  return {
+    ok: child.status === 0,
+    exitCode: child.status,
+    tail: lines.slice(-80).join('\n'),
+  };
 }
 
 export async function waitForSessionId(logPath: string, timeoutMs: number): Promise<string | null> {

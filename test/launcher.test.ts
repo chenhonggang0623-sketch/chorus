@@ -124,6 +124,13 @@ test('buildAuditArgs uses its own audit effort', () => {
   assert.equal(valueOf(args, '--effort'), 'xhigh');
 });
 
+test('buildAuditArgs can stream its output for the console', () => {
+  const args = buildAuditArgs({ prompt: 'audit', settingsPath: '/tmp/s.json', outputFormat: 'stream-json' });
+  assert.equal(valueOf(args, '--output-format'), 'stream-json');
+  assert.ok(args.includes('--verbose'));
+  assert.equal(valueOf(args, '--permission-mode'), 'plan');
+});
+
 test('buildAuditArgs runs read-only plan mode', () => {
   const args = buildAuditArgs({ prompt: 'audit', settingsPath: '/tmp/s.json' });
   assert.equal(args[0], '-p');

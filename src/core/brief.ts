@@ -85,6 +85,39 @@ export function parseBrief(markdown: string): Brief {
   return brief;
 }
 
+/** Render a brief back to the eight-field markdown the parser reads. */
+export function formatBrief(id: string, brief: Brief): string {
+  const paths = brief.allowedPaths.map((path) => `- ${path}`).join('\n');
+  return [
+    `# ${id}`,
+    '',
+    '## goal',
+    brief.goal,
+    '',
+    '## non-goals',
+    brief.nonGoals,
+    '',
+    '## allowed paths',
+    paths,
+    '',
+    '## acceptance',
+    brief.acceptance,
+    '',
+    '## test command',
+    brief.testCommand,
+    '',
+    '## base',
+    brief.base,
+    '',
+    '## deliverables',
+    brief.deliverables,
+    '',
+    '## escalate when',
+    brief.escalateWhen,
+    '',
+  ].join('\n');
+}
+
 export function validateBrief(brief: Brief): string[] {
   const errors: string[] = [];
   for (const field of REQUIRED_TEXT) {

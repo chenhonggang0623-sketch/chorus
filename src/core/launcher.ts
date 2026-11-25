@@ -114,7 +114,9 @@ export function buildAuditArgs(input: {
   settingsPath: string;
   model?: string;
   auditEffort?: string;
+  outputFormat?: 'json' | 'stream-json';
 }): string[] {
+  const outputFormat = input.outputFormat ?? 'json';
   return [
     '-p',
     input.prompt,
@@ -123,13 +125,36 @@ export function buildAuditArgs(input: {
     '--permission-prompts',
     'none',
     '--output-format',
-    'json',
+    outputFormat,
+    ...(outputFormat === 'stream-json' ? ['--verbose'] : []),
     '--settings',
     input.settingsPath,
     ...modelFlags({ model: input.model, effort: input.auditEffort }),
     '--allowedTools',
     AUDIT_TOOLS,
   ];
+}
+
+/** Prompt for the automatic repair pass: same contract, plus the failing test output. */
+export function buildFixPrompt(
+  brief: Brief,
+  task: { id: string; branch: string },
+  failure: string,
+): string {
+  return `${buildAgentPrompt(brief, task)}
+
+## This is a repair pass
+The test command failed after the previous pass. Fix the cause, keep the change inside the allowed paths, re-run the test command, and commit only source and config files.
+
+Test command: \`${brief.testCommand}\`
+
+Last failure output (tail):
+\`\`\`
+${failure}
+\`\`\`
+
+Finish by rewriting result.md with what you changed and the fresh test evidence.
+`;
 }
 
 export function buildAgentPrompt(brief: Brief, task: { id: string; branch: string }): string {
