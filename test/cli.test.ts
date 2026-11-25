@@ -176,6 +176,20 @@ test('audit refuses a branch with no commits', () => {
   assert.match(r.stderr, /no commits/i);
 });
 
+/** The audit gate reads test_status; the CLI never writes it, the console does. */
+function markTestsGreen(repo: string, id: string): void {
+  const db = join(repo, '.chorus', 'state.db');
+  const r = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(${JSON.stringify(db)});db.prepare('UPDATE tasks SET test_status=? WHERE id=?').run('pass', ${JSON.stringify(id)});`,
+    ],
+    { encoding: 'utf8' },
+  );
+  if (r.status !== 0) throw new Error(`markTestsGreen failed: ${r.stderr}`);
+}
+
 test('merge refuses a branch that committed result.md', () => {
   const repo = makeRepo();
   const bin = fakeClaude();
@@ -189,6 +203,7 @@ test('merge refuses a branch that committed result.md', () => {
   writeFileSync(join(wt, 'result.md'), 'done\nTests: pass\n');
   sh(wt, 'add', '.');
   sh(wt, 'commit', '-qm', 'feat with artifact');
+  markTestsGreen(repo, 't1');
   assert.equal(chorus(repo, bin, 'audit', 't1').status, 0);
 
   const merge = chorus(repo, bin, 'merge', 't1');
@@ -210,6 +225,7 @@ test('audit, status and merge carry a task to merged', () => {
   writeFileSync(join(wt, 'result.md'), 'done\nTests: pass\n');
   sh(wt, 'add', 'a.txt');
   sh(wt, 'commit', '-qm', 'feat: pagination');
+  markTestsGreen(repo, 't1');
 
   const audit = chorus(repo, bin, 'audit', 't1');
   assert.equal(audit.status, 0, audit.stderr);

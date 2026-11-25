@@ -17,6 +17,12 @@ export interface Task {
   allowedPaths: string[];
   testCommand: string;
   sessionId: string | null;
+  costUsd: number | null;
+  durationMs: number | null;
+  startedAt: string | null;
+  lastActivityAt: string | null;
+  testStatus: 'pass' | 'fail' | null;
+  testAttempts: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -51,6 +57,12 @@ interface TaskRow {
   allowed_paths: string;
   test_command: string;
   session_id: string | null;
+  cost_usd: number | null;
+  duration_ms: number | null;
+  started_at: string | null;
+  last_activity_at: string | null;
+  test_status: 'pass' | 'fail' | null;
+  test_attempts: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -64,6 +76,12 @@ function rowToTask(row: TaskRow): Task {
     allowedPaths: JSON.parse(row.allowed_paths) as string[],
     testCommand: row.test_command,
     sessionId: row.session_id,
+    costUsd: row.cost_usd ?? null,
+    durationMs: row.duration_ms ?? null,
+    startedAt: row.started_at ?? null,
+    lastActivityAt: row.last_activity_at ?? null,
+    testStatus: row.test_status ?? null,
+    testAttempts: row.test_attempts ?? 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -112,6 +130,47 @@ export function setSessionId(db: DatabaseSync, id: string, sessionId: string): T
   );
   appendEvent(db, id, 'session', { sessionId });
   return getTask(db, id);
+}
+
+export function recordSessionResult(
+  db: DatabaseSync,
+  id: string,
+  input: { costUsd: number | null; durationMs: number | null; startedAt?: string },
+): void {
+  const now = new Date().toISOString();
+  db.prepare(
+    'UPDATE tasks SET cost_usd = COALESCE(?, cost_usd), duration_ms = COALESCE(?, duration_ms), last_activity_at = ?, updated_at = ? WHERE id = ?',
+  ).run(input.costUsd, input.durationMs, now, now, id);
+  appendEvent(db, id, 'session:finished', { costUsd: input.costUsd, durationMs: input.durationMs });
+}
+
+export function recordTestRun(db: DatabaseSync, id: string, status: 'pass' | 'fail'): Task {
+  const now = new Date().toISOString();
+  db.prepare(
+    'UPDATE tasks SET test_status = ?, last_activity_at = ?, updated_at = ? WHERE id = ?',
+  ).run(status, now, now, id);
+  appendEvent(db, id, `tests:${status}`);
+  return getTask(db, id);
+}
+
+export function bumpTestAttempts(db: DatabaseSync, id: string): number {
+  db.prepare('UPDATE tasks SET test_attempts = test_attempts + 1, updated_at = ? WHERE id = ?').run(
+    new Date().toISOString(),
+    id,
+  );
+  return getTask(db, id).testAttempts;
+}
+
+export function markStarted(db: DatabaseSync, id: string): void {
+  const now = new Date().toISOString();
+  db.prepare('UPDATE tasks SET started_at = COALESCE(started_at, ?), last_activity_at = ?, updated_at = ? WHERE id = ?')
+    .run(now, now, now, id);
+  appendEvent(db, id, 'session:started');
+}
+
+export function touchActivity(db: DatabaseSync, id: string): void {
+  const now = new Date().toISOString();
+  db.prepare('UPDATE tasks SET last_activity_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
 }
 
 export function transition(db: DatabaseSync, id: string, next: TaskStatus): Task {

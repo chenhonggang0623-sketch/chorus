@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseBrief, validateBrief, type Brief } from '../src/core/brief.ts';
+import { formatBrief, parseBrief, validateBrief, type Brief } from '../src/core/brief.ts';
 
 const FULL = `# task-1
 
@@ -99,4 +99,18 @@ test('validateBrief rejects paths outside the worktree', () => {
 
 test('validateBrief accepts a complete brief', () => {
   assert.deepEqual(validateBrief(parseBrief(FULL)), []);
+});
+
+test('formatBrief round-trips through parseBrief', () => {
+  const parsed = parseBrief(formatBrief('task-1', parseBrief(FULL)));
+  assert.deepEqual(parsed, parseBrief(FULL));
+});
+
+test('formatBrief output passes validation', () => {
+  assert.deepEqual(validateBrief(parseBrief(formatBrief('task-1', parseBrief(FULL)))), []);
+});
+
+test('formatBrief keeps every allowed path on its own line', () => {
+  const text = formatBrief('task-1', parseBrief(FULL));
+  assert.match(text, /## allowed paths\n- src\/main\/java\/org\/datagear\/user\/\*\*\n- src\/test\/java\/org\/datagear\/user\/\*\*\n/);
 });

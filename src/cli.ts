@@ -156,6 +156,11 @@ function cmdAudit(id: string | undefined): void {
   if (commits === 0) {
     die(`no commits on ${task.branch} yet; wait for the session to finish before auditing`);
   }
+  if (task.testStatus !== 'pass') {
+    die(
+      `tests are ${task.testStatus ?? 'not run'} for ${id}; run the task in the console (or fix the failures) before auditing`,
+    );
+  }
   if (task.status === 'running' || task.status === 'pass' || task.status === 'needs-human') {
     transition(db, id, 'auditing');
   }
@@ -275,12 +280,28 @@ async function main(): Promise<void> {
     case 'resume':
       await cmdResume(rest[0], rest.slice(1).join(' '));
       break;
+    case 'serve': {
+      const { repo } = setup();
+      const flag = (name: string): string | undefined => {
+        const i = rest.indexOf(`--${name}`);
+        return i === -1 ? undefined : rest[i + 1];
+      };
+      const host = flag('host') ?? '127.0.0.1';
+      const port = Number(flag('port') ?? 8787);
+      if (!Number.isInteger(port) || port <= 0) die(`invalid --port: ${flag('port')}`);
+      if (host !== '127.0.0.1' && host !== 'localhost') {
+        console.warn(`warning: binding ${host}; the console has no authentication`);
+      }
+      const { startServer } = await import('./server/serve.ts');
+      startServer({ repo, host, port });
+      break;
+    }
     case 'agents': {
       const r = spawnSync('claude', ['agents'], { stdio: 'inherit' });
       process.exit(r.status ?? 1);
     }
     default:
-      die('usage: chorus <init|new|status|audit|merge|resume|agents> [args]');
+      die('usage: chorus <init|new|status|audit|merge|resume|serve|agents> [args]');
   }
 }
 

@@ -1,0 +1,271 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import type { Brief } from './brief.ts';
+import type { RepoConfig } from './config.ts';
+import { buildAuditPrompt, extractResult, parseVerdict } from './audit.ts';
+import { gitOrThrow } from './git.ts';
+import { buildAgentArgs, buildAgentPrompt, buildAuditArgs, buildFixPrompt } from './launcher.ts';
+import { parseStreamEvent, runTestCommand } from './runner.ts';
+import {
+  bumpTestAttempts,
+  canTransition,
+  getTask,
+  markStarted,
+  recordSessionResult,
+  recordTestRun,
+  setSessionId,
+  transition,
+} from './tasks.ts';
+
+export type SessionKind = 'dev' | 'audit';
+
+interface RunningSession {
+  child: ChildProcess;
+  kind: SessionKind;
+  startedAt: string;
+}
+
+/** In-memory table of child sessions the server is watching; nothing here survives a restart. */
+export class SessionRegistry {
+  private readonly running = new Map<string, RunningSession>();
+
+  isRunning(id: string): boolean {
+    return this.running.has(id);
+  }
+
+  attach(id: string, child: ChildProcess, kind: SessionKind): void {
+    this.running.set(id, { child, kind, startedAt: new Date().toISOString() });
+  }
+
+  detach(id: string): void {
+    this.running.delete(id);
+  }
+
+  stop(id: string): boolean {
+    const session = this.running.get(id);
+    if (!session) return false;
+    session.child.kill('SIGTERM');
+    return true;
+  }
+
+  stopAll(): void {
+    for (const session of this.running.values()) session.child.kill('SIGTERM');
+  }
+
+  list(): Array<{ taskId: string; pid: number; kind: SessionKind; startedAt: string }> {
+    return [...this.running.entries()].map(([taskId, session]) => ({
+      taskId,
+      pid: session.child.pid ?? 0,
+      kind: session.kind,
+      startedAt: session.startedAt,
+    }));
+  }
+}
+
+export interface OrchestratorDeps {
+  db: DatabaseSync;
+  taskDir: string;
+  worktrees: string;
+  registry: SessionRegistry;
+  bin: string;
+  config: RepoConfig;
+  settingsPath: string;
+}
+
+export interface SessionOutcome {
+  taskId: string;
+  kind: SessionKind;
+  exitCode: number | null;
+  verdict?: 'PASS' | 'BLOCK' | null;
+}
+
+function lastResultEvent(logPath: string): ReturnType<typeof parseStreamEvent> {
+  if (!existsSync(logPath)) return null;
+  const lines = readFileSync(logPath, 'utf8').split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const event = parseStreamEvent(lines[i]);
+    if (event?.type === 'result') return event;
+  }
+  return null;
+}
+
+function lastSessionId(logPath: string): string | null {
+  if (!existsSync(logPath)) return null;
+  for (const line of readFileSync(logPath, 'utf8').split('\n')) {
+    const event = parseStreamEvent(line);
+    if (event?.sessionId) return event.sessionId;
+  }
+  return null;
+}
+
+function spawnSession(
+  deps: OrchestratorDeps,
+  input: { taskId: string; kind: SessionKind; cwd: string; logPath: string; args: string[]; onExit: (exitCode: number | null) => void },
+): number {
+  const fd = openSync(input.logPath, 'a');
+  const child = spawn(deps.bin, input.args, { cwd: input.cwd, stdio: ['ignore', fd, fd] });
+  closeSync(fd);
+  deps.registry.attach(input.taskId, child, input.kind);
+  child.on('close', (code) => {
+    deps.registry.detach(input.taskId);
+    input.onExit(code);
+  });
+  return child.pid ?? 0;
+}
+
+/** How many automatic repair sessions a failing test run may trigger. */
+export const MAX_FIX_ATTEMPTS = 2;
+
+export function startDevSession(
+  deps: OrchestratorDeps,
+  input: { id: string; brief: Brief; branch: string; fixFailure?: string },
+): { pid: number; done: Promise<SessionOutcome> } {
+  const task = getTask(deps.db, input.id);
+  const worktree = join(deps.worktrees, input.id);
+  const logPath = join(deps.taskDir, input.id, 'session.log');
+  if (task.status === 'queued' || task.status === 'needs-human' || task.status === 'blocked') {
+    transition(deps.db, input.id, 'running');
+  }
+  markStarted(deps.db, input.id);
+
+  let resolveDone: (outcome: SessionOutcome) => void = () => undefined;
+  const done = new Promise<SessionOutcome>((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const pid = spawnSession(deps, {
+    taskId: input.id,
+    kind: 'dev',
+    cwd: worktree,
+    logPath,
+    args: buildAgentArgs({
+      prompt: input.fixFailure
+        ? buildFixPrompt(input.brief, { id: input.id, branch: input.branch }, input.fixFailure)
+        : buildAgentPrompt(input.brief, { id: input.id, branch: input.branch }),
+      settingsPath: deps.settingsPath,
+      outputFormat: 'stream-json',
+      testCommand: input.brief.testCommand,
+      permissionMode: deps.config.permissionMode,
+      model: deps.config.model,
+      effort: deps.config.effort,
+    }),
+    onExit: (exitCode) => {
+      const result = lastResultEvent(logPath);
+      const sessionId = lastSessionId(logPath);
+      if (sessionId) setSessionId(deps.db, input.id, sessionId);
+      recordSessionResult(deps.db, input.id, {
+        costUsd: result?.costUsd ?? null,
+        durationMs: result?.durationMs ?? null,
+      });
+      const current = getTask(deps.db, input.id);
+      const failed = exitCode !== 0 || result === null;
+      if (failed) {
+        if (canTransition(current.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+        resolveDone({ taskId: input.id, kind: 'dev', exitCode });
+        return;
+      }
+
+      const test = runTestCommand({
+        cwd: worktree,
+        command: input.brief.testCommand,
+        logPath: join(deps.taskDir, input.id, 'test.log'),
+      });
+      const afterTest = recordTestRun(deps.db, input.id, test.ok ? 'pass' : 'fail');
+
+      if (!test.ok) {
+        if (afterTest.testAttempts < MAX_FIX_ATTEMPTS) {
+          bumpTestAttempts(deps.db, input.id);
+          const fix = startDevSession(deps, {
+            id: input.id,
+            brief: input.brief,
+            branch: input.branch,
+            fixFailure: test.tail,
+          });
+          fix.done.catch(() => undefined);
+        } else if (canTransition(afterTest.status, 'needs-human')) {
+          transition(deps.db, input.id, 'needs-human');
+        }
+      }
+
+      resolveDone({ taskId: input.id, kind: 'dev', exitCode });
+    },
+  });
+
+  return { pid, done };
+}
+
+export function startAuditSession(
+  deps: OrchestratorDeps,
+  input: { id: string; brief: Brief },
+): { done: Promise<SessionOutcome> } {
+  const task = getTask(deps.db, input.id);
+  const worktree = join(deps.worktrees, input.id);
+  const taskDir = join(deps.taskDir, input.id);
+  const logPath = join(taskDir, 'audit.log');
+
+  if (task.testStatus !== 'pass') {
+    throw new Error(
+      `tests are ${task.testStatus ?? 'not run'} for ${input.id}; a green test run is required before auditing`,
+    );
+  }
+  if (['running', 'pass', 'needs-human', 'auditing'].includes(task.status)) {
+    if (task.status !== 'auditing') transition(deps.db, input.id, 'auditing');
+  } else {
+    throw new Error(`cannot audit a task in status ${task.status}`);
+  }
+
+  const diff = gitOrThrow(worktree, 'diff', `${task.base}...HEAD`);
+  const resultCandidates = [join(worktree, 'result.md'), join(taskDir, 'result.md')];
+  const resultPath = resultCandidates.find((path) => existsSync(path));
+  const testOutput = resultPath ? readFileSync(resultPath, 'utf8') : '(no result.md was produced)';
+
+  let resolveDone: (outcome: SessionOutcome) => void = () => undefined;
+  const done = new Promise<SessionOutcome>((resolve) => {
+    resolveDone = resolve;
+  });
+
+  spawnSession(deps, {
+    taskId: input.id,
+    kind: 'audit',
+    cwd: worktree,
+    logPath,
+    args: buildAuditArgs({
+      prompt: buildAuditPrompt({ brief: input.brief, diff, testOutput }),
+      settingsPath: deps.settingsPath,
+      model: deps.config.model,
+      auditEffort: deps.config.auditEffort,
+      outputFormat: 'stream-json',
+    }),
+    onExit: () => {
+      const raw = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
+      const text = extractResult(raw);
+      const reportPath = join(taskDir, 'audit.md');
+      writeFileSync(reportPath, `${text}\n`);
+      const verdict = parseVerdict(raw);
+      if (verdict) {
+        deps.db
+          .prepare('INSERT INTO audits (task_id, ts, verdict, report_path) VALUES (?, ?, ?, ?)')
+          .run(input.id, new Date().toISOString(), verdict, reportPath);
+      }
+      const current = getTask(deps.db, input.id);
+      const next = verdict === 'PASS' ? 'pass' : verdict === 'BLOCK' ? 'blocked' : 'needs-human';
+      if (canTransition(current.status, next)) transition(deps.db, input.id, next);
+      resolveDone({ taskId: input.id, kind: 'audit', exitCode: 0, verdict });
+    },
+  });
+
+  return { done };
+}
+
+export function stopSession(deps: OrchestratorDeps, id: string): boolean {
+  const stopped = deps.registry.stop(id);
+  const row = deps.db.prepare('SELECT status FROM tasks WHERE id = ?').get(id) as
+    | { status: string }
+    | undefined;
+  if (row && canTransition(row.status as never, 'needs-human')) {
+    transition(deps.db, id, 'needs-human');
+  }
+  return stopped;
+}

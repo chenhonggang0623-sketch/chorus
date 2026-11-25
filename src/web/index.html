@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chorus</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header>
+    <h1>Chorus</h1>
+    <span class="hint">服务器随终端关闭而停止</span>
+  </header>
+
+  <main>
+    <section id="list-pane">
+      <div class="toolbar">
+        <button id="btn-new">新建任务</button>
+        <button id="btn-start" disabled>启动选中</button>
+        <button id="btn-refresh">刷新</button>
+        <span id="list-errors" class="errors"></span>
+      </div>
+      <table id="tasks">
+        <thead>
+          <tr>
+            <th></th><th>ID</th><th>状态</th><th>分支</th><th>提交</th>
+            <th>审计</th><th>花费</th><th>最近活动</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="detail-pane" hidden>
+      <div class="detail-head">
+        <div>
+          <h2 id="detail-id"></h2>
+          <div id="detail-meta" class="meta"></div>
+        </div>
+        <div class="actions">
+          <button data-act="start">启动</button>
+          <button data-act="stop">停止</button>
+          <button data-act="audit">审计</button>
+          <button data-act="merge">合并</button>
+          <button data-act="edit">编辑 brief</button>
+          <button data-act="close">关闭</button>
+        </div>
+      </div>
+      <div id="detail-errors" class="errors"></div>
+
+      <div class="tabs">
+        <button class="tab active" data-tab="stream">对话流</button>
+        <button class="tab" data-tab="tests">测试输出</button>
+        <button class="tab" data-tab="diff">diff</button>
+        <button class="tab" data-tab="audit">审计报告</button>
+        <button class="tab" data-tab="brief">brief</button>
+      </div>
+
+      <div class="tab-body">
+        <div data-panel="stream" class="panel active">
+          <div class="stream-tools">
+            <button class="kind active" data-kind="session">会话输出</button>
+            <button class="kind" data-kind="audit">审计输出</button>
+            <label><input type="checkbox" id="follow" checked> 跟随最新</label>
+            <span id="stream-status" class="meta"></span>
+          </div>
+          <div id="stream" class="stream"></div>
+        </div>
+        <pre data-panel="tests" class="panel"></pre>
+        <pre data-panel="diff" class="panel"></pre>
+        <pre data-panel="audit" class="panel"></pre>
+        <pre data-panel="brief" class="panel"></pre>
+      </div>
+    </section>
+
+    <section id="editor-pane" hidden>
+      <h2>Brief</h2>
+      <form id="brief-form">
+        <label>任务 ID <input name="id" required pattern="[A-Za-z0-9._\-]+"></label>
+        <label>goal <textarea name="goal" rows="3" required></textarea></label>
+        <label>non-goals <textarea name="nonGoals" rows="2"></textarea></label>
+        <label>allowed paths（每行一个） <textarea name="allowedPaths" rows="4" required></textarea></label>
+        <label>acceptance <textarea name="acceptance" rows="3" required></textarea></label>
+        <label>test command <input name="testCommand" required></label>
+        <label>base <input name="base" required></label>
+        <label>deliverables <textarea name="deliverables" rows="2" required></textarea></label>
+        <label>escalate when <textarea name="escalateWhen" rows="2" required></textarea></label>
+        <div class="actions">
+          <button type="submit">保存</button>
+          <button type="button" id="btn-cancel-edit">取消</button>
+        </div>
+        <div id="editor-errors" class="errors"></div>
+      </form>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

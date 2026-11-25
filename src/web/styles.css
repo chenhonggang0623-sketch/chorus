@@ -1,0 +1,132 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fbfbfa;
+  --fg: #1f2328;
+  --muted: #6b7280;
+  --line: #e5e7eb;
+  --accent: #2563eb;
+  --panel: #ffffff;
+  --code: #f3f4f6;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115;
+    --fg: #e6e6e6;
+    --muted: #9aa0a6;
+    --line: #262a31;
+    --accent: #7aa2ff;
+    --panel: #15181d;
+    --code: #1b1f26;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font: 14px/1.5 -apple-system, "SF Pro Text", "Helvetica Neue", "PingFang SC", sans-serif;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+header h1 { font-size: 16px; margin: 0; letter-spacing: 0.02em; }
+.hint, .meta { color: var(--muted); font-size: 12px; }
+
+main { padding: 16px; display: grid; gap: 20px; }
+
+.toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+
+button {
+  font: inherit;
+  padding: 5px 11px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--fg);
+  border-radius: 6px;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: 0.45; cursor: default; }
+
+.errors { color: #b91c1c; font-size: 12px; white-space: pre-wrap; }
+@media (prefers-color-scheme: dark) { .errors { color: #ff8f8f; } }
+
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+th { font-weight: 600; color: var(--muted); font-size: 12px; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+tbody tr.current { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+tbody tr.status-running td:nth-child(3) { color: var(--accent); font-weight: 600; }
+tbody tr.status-draft td:nth-child(3) { color: var(--muted); }
+
+.detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.detail-head h2 { margin: 0 0 4px; font-size: 15px; }
+.actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.tabs { display: flex; gap: 4px; margin: 14px 0 0; border-bottom: 1px solid var(--line); }
+.tab { border: none; background: none; border-radius: 0; padding: 7px 10px; color: var(--muted); }
+.tab.active { color: var(--fg); border-bottom: 2px solid var(--accent); font-weight: 600; }
+
+.tab-body { margin-top: 10px; }
+.panel { display: none; }
+.panel.active { display: block; }
+
+pre {
+  background: var(--code);
+  padding: 10px;
+  border-radius: 6px;
+  overflow: auto;
+  max-height: 62vh;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}
+
+.stream-tools { display: flex; gap: 14px; align-items: center; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+
+.stream {
+  height: 62vh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.event { border-left: 2px solid var(--line); padding-left: 10px; }
+.event.assistant { border-color: var(--accent); }
+.event.user { border-color: var(--muted); }
+.event.result { border-color: #16a34a; color: var(--muted); font-size: 12px; }
+
+.assistant-text { white-space: pre-wrap; }
+
+details > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+details.thinking > summary { color: var(--accent); }
+.thinking-body { white-space: pre-wrap; color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+details pre { margin-top: 6px; max-height: 30vh; font-size: 12px; }
+
+#editor-pane form { display: grid; gap: 10px; max-width: 760px; }
+#editor-pane label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+input, textarea {
+  font: inherit;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  width: 100%;
+}
+textarea { resize: vertical; }

@@ -1,5 +1,22 @@
 import { DatabaseSync } from 'node:sqlite';
 
+const MIGRATIONS: Array<{ column: string; sql: string }> = [
+  { column: 'cost_usd', sql: 'ALTER TABLE tasks ADD COLUMN cost_usd REAL' },
+  { column: 'duration_ms', sql: 'ALTER TABLE tasks ADD COLUMN duration_ms INTEGER' },
+  { column: 'started_at', sql: 'ALTER TABLE tasks ADD COLUMN started_at TEXT' },
+  { column: 'last_activity_at', sql: 'ALTER TABLE tasks ADD COLUMN last_activity_at TEXT' },
+  { column: 'test_status', sql: 'ALTER TABLE tasks ADD COLUMN test_status TEXT' },
+  { column: 'test_attempts', sql: 'ALTER TABLE tasks ADD COLUMN test_attempts INTEGER NOT NULL DEFAULT 0' },
+];
+
+function migrate(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
+  const existing = new Set(columns.map((c) => c.name));
+  for (const migration of MIGRATIONS) {
+    if (!existing.has(migration.column)) db.exec(migration.sql);
+  }
+}
+
 export function openDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   db.exec(`
@@ -31,5 +48,6 @@ export function openDb(path: string): DatabaseSync {
       report_path TEXT NOT NULL
     );
   `);
+  migrate(db);
   return db;
 }

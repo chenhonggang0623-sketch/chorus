@@ -1,0 +1,166 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDb } from '../src/core/db.ts';
+import { createTask, getTask, recordTestRun, transition } from '../src/core/tasks.ts';
+import { SessionRegistry, startAuditSession, startDevSession, stopSession } from '../src/core/orchestrator.ts';
+import type { Brief } from '../src/core/brief.ts';
+
+const brief: Brief = {
+  goal: 'g',
+  nonGoals: '',
+  allowedPaths: ['src/**'],
+  acceptance: 'a',
+  testCommand: 'true',
+  base: 'dev-ai',
+  deliverables: 'result.md',
+  escalateWhen: 'e',
+};
+
+function fakeBin(script: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'chorus-bin-'));
+  const path = join(dir, 'fake-claude');
+  writeFileSync(path, `#!/bin/sh\n${script}\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+function gitRepo(path: string): void {
+  const run = (args: string[]) => {
+    const r = spawnSync('git', args, { cwd: path, encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+  };
+  run(['init', '-b', 'dev-ai']);
+  run(['config', 'user.email', 'test@example.com']);
+  run(['config', 'user.name', 'test']);
+  writeFileSync(join(path, 'a.txt'), 'a\n');
+  run(['add', '.']);
+  run(['commit', '-m', 'base']);
+}
+
+function harness(script: string) {
+  const root = mkdtempSync(join(tmpdir(), 'chorus-orch-'));
+  const db = openDb(join(root, 'state.db'));
+  const taskDir = join(root, 'tasks');
+  const worktrees = join(root, 'worktrees');
+  mkdirSync(join(taskDir, 't1'), { recursive: true });
+  mkdirSync(join(worktrees, 't1'), { recursive: true });
+  gitRepo(join(worktrees, 't1'));
+  createTask(db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths: ['src/**'], testCommand: 'true' });
+  return {
+    root,
+    db,
+    taskDir,
+    worktrees,
+    deps: {
+      db,
+      taskDir,
+      worktrees,
+      registry: new SessionRegistry(),
+      bin: fakeBin(script),
+      config: { permissionMode: 'bypassPermissions' as const, copyToWorktree: [] },
+      settingsPath: join(root, 'settings.json'),
+    },
+  };
+}
+
+const devScript = [
+  `echo '{"type":"system","session_id":"sess-9"}'`,
+  `echo '{"type":"result","result":"done","total_cost_usd":0.42,"duration_ms":1234}'`,
+].join('\n');
+
+test('a dev session moves queued to running and records cost and duration', async () => {
+  const h = harness(devScript);
+  const { pid, done } = startDevSession(h.deps, { id: 't1', brief, branch: 'orch/t1' });
+  assert.ok(pid > 0);
+  assert.equal(h.deps.registry.isRunning('t1'), true);
+  await done;
+  const task = getTask(h.db, 't1');
+  assert.equal(task.status, 'running');
+  assert.equal(task.sessionId, 'sess-9');
+  assert.equal(task.costUsd, 0.42);
+  assert.equal(task.durationMs, 1234);
+  assert.equal(h.deps.registry.isRunning('t1'), false);
+  assert.match(readFileSync(join(h.taskDir, 't1', 'session.log'), 'utf8'), /"type":"result"/);
+});
+
+test('a dev session that dies without a result needs a human', async () => {
+  const h = harness('exit 3');
+  const { done } = startDevSession(h.deps, { id: 't1', brief, branch: 'orch/t1' });
+  await done;
+  assert.equal(getTask(h.db, 't1').status, 'needs-human');
+});
+
+test('a failing test run starts a repair session and counts the attempt', async () => {
+  const h = harness(devScript);
+  const failingBrief = { ...brief, testCommand: 'exit 1' };
+  const { done } = startDevSession(h.deps, { id: 't1', brief: failingBrief, branch: 'orch/t1' });
+  await done;
+  const task = getTask(h.db, 't1');
+  assert.equal(task.testStatus, 'fail');
+  assert.equal(task.testAttempts, 1);
+  assert.equal(task.status, 'running');
+  assert.equal(existsSync(join(h.taskDir, 't1', 'test.log')), true);
+  // the repair session is still running against the fake bin, which exits at once
+  await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
+test('a failing test run gives up after the attempt cap', async () => {
+  const h = harness(devScript);
+  const failingBrief = { ...brief, testCommand: 'exit 1' };
+  const first = startDevSession(h.deps, { id: 't1', brief: failingBrief, branch: 'orch/t1' });
+  await first.done;
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const second = startDevSession(h.deps, { id: 't1', brief: failingBrief, branch: 'orch/t1' });
+  await second.done;
+  attemptLoop: for (let i = 0; i < 40; i++) {
+    const task = getTask(h.db, 't1');
+    if (task.status === 'needs-human') break attemptLoop;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const task = getTask(h.db, 't1');
+  assert.equal(task.testAttempts, 2);
+  assert.equal(task.status, 'needs-human');
+});
+
+test('an audit is refused while the tests are not green', () => {
+  const h = harness(devScript);
+  assert.throws(() => startAuditSession(h.deps, { id: 't1', brief }), /green test run is required/);
+});
+
+test('an audit session writes audit.md and passes the task on VERDICT: PASS', async () => {
+  const h = harness(
+    `echo '{"type":"result","result":"VERDICT: PASS","total_cost_usd":0.1,"duration_ms":10}'`,
+  );
+  transition(h.db, 't1', 'running');
+  recordTestRun(h.db, 't1', 'pass');
+  const { done } = startAuditSession(h.deps, { id: 't1', brief });
+  await done;
+  const task = getTask(h.db, 't1');
+  assert.equal(task.status, 'pass');
+  const report = readFileSync(join(h.taskDir, 't1', 'audit.md'), 'utf8');
+  assert.match(report, /VERDICT: PASS/);
+  const audits = h.db.prepare('SELECT verdict FROM audits WHERE task_id = ?').all('t1') as Array<{ verdict: string }>;
+  assert.deepEqual(audits.map((a) => a.verdict), ['PASS']);
+});
+
+test('an audit session without a verdict needs a human', async () => {
+  const h = harness(`echo '{"type":"result","result":"no idea"}'`);
+  transition(h.db, 't1', 'running');
+  recordTestRun(h.db, 't1', 'pass');
+  const { done } = startAuditSession(h.deps, { id: 't1', brief });
+  await done;
+  assert.equal(getTask(h.db, 't1').status, 'needs-human');
+  assert.equal(existsSync(join(h.taskDir, 't1', 'audit.md')), true);
+});
+
+test('stopping a session needs a human and leaves no registry entry', async () => {
+  const h = harness('sleep 5');
+  startDevSession(h.deps, { id: 't1', brief, branch: 'orch/t1' });
+  assert.equal(h.deps.registry.isRunning('t1'), true);
+  assert.equal(stopSession(h.deps, 't1'), true);
+  assert.equal(getTask(h.db, 't1').status, 'needs-human');
+});
