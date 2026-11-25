@@ -282,6 +282,14 @@ async function main(): Promise<void> {
       break;
     case 'serve': {
       const { repo } = setup();
+      if (rest.includes('--stop')) {
+        const { stopServe } = await import('./server/pidfile.ts');
+        const { serveStatePath } = await import('./server/serve.ts');
+        const result = await stopServe(serveStatePath(repo));
+        if (result.stopped) console.log(`stopped chorus serve (pid ${result.pid})`);
+        else die(`could not stop chorus serve: ${result.reason}`);
+        break;
+      }
       const flag = (name: string): string | undefined => {
         const i = rest.indexOf(`--${name}`);
         return i === -1 ? undefined : rest[i + 1];
