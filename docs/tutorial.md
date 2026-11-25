@@ -354,7 +354,10 @@ brief 少字段。goal、allowed paths、acceptance、test command、base、deli
 
 ```bash
 chorus serve                   # 默认 http://127.0.0.1:8787
+chorus serve --stop            # 关掉本仓库的控制台
 ```
+
+启动信息会写进 `.chorus/serve.json`（pid/端口/绑定地址）。`serve --stop` 按这个文件发 `SIGTERM`，服务器会先停掉它管理的所有会话再退出。没有这个文件、或里面的 pid 已经不在了，命令会直接告诉你，不会误杀别的进程。
 
 在浏览器打开这个地址：
 

@@ -1,8 +1,10 @@
 import { serve } from '@hono/node-server';
+import { join } from 'node:path';
 import { chorusPaths, loadRepoConfig, type Paths } from '../core/config.ts';
 import { openDb } from '../core/db.ts';
 import { SessionRegistry } from '../core/orchestrator.ts';
 import { createApp, type ServerDeps } from './app.ts';
+import { removeServeState, writeServeState } from './pidfile.ts';
 
 const BIN = process.env.CHORUS_CLAUDE_BIN ?? 'claude';
 
@@ -28,16 +30,29 @@ export function buildDeps(repo: string): ServerDeps {
   };
 }
 
+export function serveStatePath(repo: string): string {
+  return join(repo, '.chorus', 'serve.json');
+}
+
 export function startServer(options: ServeOptions): { deps: ServerDeps; close: () => void } {
   const deps = buildDeps(options.repo);
   const app = createApp(deps);
+  const statePath = serveStatePath(options.repo);
   const server = serve({ fetch: app.fetch, hostname: options.host, port: options.port }, (info) => {
+    writeServeState(statePath, {
+      pid: process.pid,
+      port: info.port,
+      host: options.host,
+      startedAt: new Date().toISOString(),
+    });
     console.log(`chorus serving ${options.repo}`);
     console.log(`  http://${options.host}:${info.port}`);
-    console.log('  keep this terminal open: closing it stops every running session');
+    console.log(`  stop it with: chorus serve --stop   (state: ${statePath})`);
+    console.log('  closing this terminal stops every running session too');
   });
   const close = () => {
     deps.registry.stopAll();
+    removeServeState(statePath);
     server.close();
   };
   process.on('SIGINT', () => {

@@ -48,7 +48,10 @@ node src/cli.ts resume t1     # 审计 BLOCK 后回原会话返工
 ```bash
 node src/cli.ts serve            # http://127.0.0.1:8787
 node src/cli.ts serve --port 9000 --host 0.0.0.0   # 对外绑定会打印警告
+node src/cli.ts serve --stop     # 关掉本仓库正在跑的控制台
 ```
+
+`serve` 启动时把 `{pid, port, host, startedAt}` 写进 `.chorus/serve.json`；`serve --stop` 读这个文件发 `SIGTERM`，服务器在退出前先杀掉它管的会话，然后删除该文件。pid 已死时会清掉过期文件并告诉你。
 
 页面里能做的事：
 
