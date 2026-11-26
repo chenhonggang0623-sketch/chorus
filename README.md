@@ -53,19 +53,36 @@ node src/cli.ts serve --stop     # 关掉本仓库正在跑的控制台
 
 `serve` 启动时把 `{pid, port, host, startedAt}` 写进 `.chorus/serve.json`；`serve --stop` 读这个文件发 `SIGTERM`，服务器在退出前先杀掉它管的会话，然后删除该文件。pid 已死时会清掉过期文件并告诉你。
 
+前端是 React + Vite + Tailwind，构建产物在 `src/web/dist`，由 `serve` 直接托管。改了前端要 `npm run build:web`；开发时 `npm run dev:web` 起在 5273 并把 `/api` 代理到 8787。
+
 页面里能做的事：
 
-- 列表看全部任务（含只写了 brief、还没启动的 draft），进行中置顶
-- 表单写 brief（八字段），保存即写 `.chorus/tasks/<id>/brief.md`，文件仍是唯一真相
-- 勾选多个任务一起启动；allowed paths 有交集时拒绝这一批并指出冲突的任务对
-- 点开任一任务看 **对话流**（思考折叠、工具调用与结果配对）、测试输出、diff、审计报告
-- 启动 / 停止 / 审计 / 合并；显示本任务花费与耗时
+- **看板**：待启动 / 进行中 / 已完成 三列，卡片带状态点、测试状态、审计结论、花费；勾选多个任务一起启动
+- **需求拆解**：粘一段需求，一次模型调用拆成若干 brief 草稿；草稿可逐份编辑，整批保存前检查 allowed paths 两两不相交，冲突直接阻断
+- **手写 brief**：八字段表单，保存即写 `.chorus/tasks/<id>/brief.md`，文件仍是唯一真相
+- **任务视图**：左任务是状态点列表，中间实时对话流（思考折叠、工具调用与结果配对），右侧 diff / 审计报告 / 测试输出 / brief 四个标签
+- **Inbox**：只收 `needs-human`、审计 BLOCK、测试连续失败、返工用尽、预算告警
+- 启动 / 停止 / 审计 / 合并；顶栏显示并发占用、本轮花费、模型与档位
 
 **测试门禁**：开发会话结束后，服务器自己在 worktree 里跑 brief 的 test command（输出写 `.chorus/tasks/<id>/test.log`）。
 
 - 通过 → 记 `test_status=pass`，才允许审计
 - 失败 → 自动起一个修复会话（带上失败的测试输出，上限 2 次）；仍失败转 `needs-human`
 - 审计与合并都以最近一次测试为 `pass` 为前提；CLI 的 `audit` 同样受此门禁
+
+**审计 BLOCK 自动返工**：审计结论为 BLOCK 时，带着 `audit.md` 的 findings 自动起一次返工会话；再 BLOCK 转 `needs-human`。
+
+**预算与并发**（`.chorus/config.json`，默认都不设限）：
+
+```json
+{
+  "maxConcurrent": 3,
+  "split": { "maxBriefs": 4 },
+  "budget": { "perTaskUsd": null, "perRunUsd": null, "onExceed": "warn" }
+}
+```
+
+`onExceed: "warn"` 只提示；`"pause"` 超限后不再自动起修复/返工会话（人工启动不受限）。`maxConcurrent` 在看板顶栏显示为 `运行中/上限`，超出时整批启动会被拒绝。
 
 对话流通过 SSE 实时推送，先从 `session.log` 最近 512KB 开始，断线用字节偏移续传。关页面不影响会话。
 

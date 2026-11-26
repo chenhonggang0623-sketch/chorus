@@ -24,6 +24,19 @@ export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+export interface BudgetConfig {
+  /** Cap for one task's accumulated cost; null means no cap. */
+  perTaskUsd: number | null;
+  /** Cap for every task started by this server process; null means no cap. */
+  perRunUsd: number | null;
+  /** warn keeps working and shows a banner; pause stops automatic sessions. */
+  onExceed: 'warn' | 'pause';
+}
+
+export interface SplitConfig {
+  maxBriefs: number;
+}
+
 export interface RepoConfig {
   permissionMode: 'acceptEdits' | 'bypassPermissions';
   /** Model passed to every session as `--model`; unset keeps the CLI default. */
@@ -32,8 +45,14 @@ export interface RepoConfig {
   effort?: Effort;
   /** Effort for audit sessions; unset keeps the CLI default. */
   auditEffort?: Effort;
+  maxConcurrent: number;
+  split: SplitConfig;
+  budget: BudgetConfig;
   copyToWorktree: string[];
 }
+
+export const DEFAULT_MAX_CONCURRENT = 3;
+export const DEFAULT_MAX_BRIEFS = 4;
 
 function readEffort(value: unknown): Effort | undefined {
   return typeof value === 'string' && (EFFORTS as string[]).includes(value) ? (value as Effort) : undefined;
@@ -43,8 +62,28 @@ function readModel(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
 }
 
+function readPositiveInt(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+function readCap(value: unknown): number | null {
+  return typeof value === 'number' && value > 0 ? value : null;
+}
+
+function readBudget(value: unknown): BudgetConfig {
+  const raw = (value ?? {}) as Partial<BudgetConfig>;
+  return {
+    perTaskUsd: readCap(raw.perTaskUsd),
+    perRunUsd: readCap(raw.perRunUsd),
+    onExceed: raw.onExceed === 'pause' ? 'pause' : 'warn',
+  };
+}
+
 export const DEFAULT_CONFIG: RepoConfig = {
   permissionMode: 'bypassPermissions',
+  maxConcurrent: DEFAULT_MAX_CONCURRENT,
+  split: { maxBriefs: DEFAULT_MAX_BRIEFS },
+  budget: { perTaskUsd: null, perRunUsd: null, onExceed: 'warn' },
   copyToWorktree: ['.claude', 'CLAUDE.md', 'AGENTS.md', '.mcp.json', '.env', '.env.local'],
 };
 
@@ -115,6 +154,9 @@ export function loadRepoConfig(paths: Paths): RepoConfig {
     model: readModel(raw.model),
     effort: readEffort(raw.effort),
     auditEffort: readEffort(raw.auditEffort),
+    maxConcurrent: readPositiveInt(raw.maxConcurrent, DEFAULT_MAX_CONCURRENT),
+    split: { maxBriefs: readPositiveInt(raw.split?.maxBriefs, DEFAULT_MAX_BRIEFS) },
+    budget: readBudget(raw.budget),
     copyToWorktree: Array.isArray(raw.copyToWorktree)
       ? raw.copyToWorktree
       : [...DEFAULT_CONFIG.copyToWorktree],

@@ -6,9 +6,11 @@ import type { Brief } from './brief.ts';
 import type { RepoConfig } from './config.ts';
 import { buildAuditPrompt, extractResult, parseVerdict } from './audit.ts';
 import { gitOrThrow } from './git.ts';
-import { buildAgentArgs, buildAgentPrompt, buildAuditArgs, buildFixPrompt } from './launcher.ts';
+import { budgetVerdict } from './budget.ts';
+import { buildAgentArgs, buildAgentPrompt, buildAuditArgs, buildFixPrompt, buildReworkPrompt } from './launcher.ts';
 import { parseStreamEvent, runTestCommand } from './runner.ts';
 import {
+  bumpReviewAttempts,
   bumpTestAttempts,
   canTransition,
   getTask,
@@ -72,6 +74,8 @@ export interface OrchestratorDeps {
   bin: string;
   config: RepoConfig;
   settingsPath: string;
+  /** Cost of every task started by this process; the budget gate reads it. */
+  runCostUsd?: number;
 }
 
 export interface SessionOutcome {
@@ -108,19 +112,27 @@ function spawnSession(
   const child = spawn(deps.bin, input.args, { cwd: input.cwd, stdio: ['ignore', fd, fd] });
   closeSync(fd);
   deps.registry.attach(input.taskId, child, input.kind);
-  child.on('close', (code) => {
+  let settled = false;
+  const finish = (code: number | null) => {
+    if (settled) return;
+    settled = true;
     deps.registry.detach(input.taskId);
     input.onExit(code);
-  });
+  };
+  child.on('error', () => finish(null));
+  child.on('close', (code) => finish(code));
   return child.pid ?? 0;
 }
 
 /** How many automatic repair sessions a failing test run may trigger. */
 export const MAX_FIX_ATTEMPTS = 2;
 
+/** How many automatic rework sessions a BLOCK verdict may trigger. */
+export const MAX_REWORK_ATTEMPTS = 1;
+
 export function startDevSession(
   deps: OrchestratorDeps,
-  input: { id: string; brief: Brief; branch: string; fixFailure?: string },
+  input: { id: string; brief: Brief; branch: string; fixFailure?: string; reworkFindings?: string },
 ): { pid: number; done: Promise<SessionOutcome> } {
   const task = getTask(deps.db, input.id);
   const worktree = join(deps.worktrees, input.id);
@@ -141,9 +153,11 @@ export function startDevSession(
     cwd: worktree,
     logPath,
     args: buildAgentArgs({
-      prompt: input.fixFailure
-        ? buildFixPrompt(input.brief, { id: input.id, branch: input.branch }, input.fixFailure)
-        : buildAgentPrompt(input.brief, { id: input.id, branch: input.branch }),
+      prompt: input.reworkFindings
+        ? buildReworkPrompt(input.brief, { id: input.id, branch: input.branch }, input.reworkFindings)
+        : input.fixFailure
+          ? buildFixPrompt(input.brief, { id: input.id, branch: input.branch }, input.fixFailure)
+          : buildAgentPrompt(input.brief, { id: input.id, branch: input.branch }),
       settingsPath: deps.settingsPath,
       outputFormat: 'stream-json',
       testCommand: input.brief.testCommand,
@@ -159,6 +173,7 @@ export function startDevSession(
         costUsd: result?.costUsd ?? null,
         durationMs: result?.durationMs ?? null,
       });
+      if (result?.costUsd) deps.runCostUsd = (deps.runCostUsd ?? 0) + result.costUsd;
       const current = getTask(deps.db, input.id);
       const failed = exitCode !== 0 || result === null;
       if (failed) {
@@ -175,7 +190,11 @@ export function startDevSession(
       const afterTest = recordTestRun(deps.db, input.id, test.ok ? 'pass' : 'fail');
 
       if (!test.ok) {
-        if (afterTest.testAttempts < MAX_FIX_ATTEMPTS) {
+        const budget = budgetVerdict(deps.config.budget, {
+          taskCostUsd: afterTest.costUsd ?? 0,
+          runCostUsd: deps.runCostUsd ?? 0,
+        });
+        if (afterTest.testAttempts < MAX_FIX_ATTEMPTS && !budget.paused) {
           bumpTestAttempts(deps.db, input.id);
           const fix = startDevSession(deps, {
             id: input.id,
@@ -240,6 +259,8 @@ export function startAuditSession(
     }),
     onExit: () => {
       const raw = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
+      const auditResult = lastResultEvent(logPath);
+      if (auditResult?.costUsd) deps.runCostUsd = (deps.runCostUsd ?? 0) + auditResult.costUsd;
       const text = extractResult(raw);
       const reportPath = join(taskDir, 'audit.md');
       writeFileSync(reportPath, `${text}\n`);
@@ -252,6 +273,25 @@ export function startAuditSession(
       const current = getTask(deps.db, input.id);
       const next = verdict === 'PASS' ? 'pass' : verdict === 'BLOCK' ? 'blocked' : 'needs-human';
       if (canTransition(current.status, next)) transition(deps.db, input.id, next);
+
+      if (verdict === 'BLOCK' && current.reviewAttempts < MAX_REWORK_ATTEMPTS) {
+        const budget = budgetVerdict(deps.config.budget, {
+          taskCostUsd: current.costUsd ?? 0,
+          runCostUsd: deps.runCostUsd ?? 0,
+        });
+        if (!budget.paused) {
+          bumpReviewAttempts(deps.db, input.id);
+          transition(deps.db, input.id, 'running');
+          const rework = startDevSession(deps, {
+            id: input.id,
+            brief: input.brief,
+            branch: current.branch,
+            reworkFindings: text,
+          });
+          rework.done.catch(() => undefined);
+        }
+      }
+
       resolveDone({ taskId: input.id, kind: 'audit', exitCode: 0, verdict });
     },
   });

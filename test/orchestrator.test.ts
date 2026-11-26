@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import { openDb } from '../src/core/db.ts';
 import { createTask, getTask, recordTestRun, transition } from '../src/core/tasks.ts';
 import { SessionRegistry, startAuditSession, startDevSession, stopSession } from '../src/core/orchestrator.ts';
@@ -61,7 +62,7 @@ function harness(script: string) {
       worktrees,
       registry: new SessionRegistry(),
       bin: fakeBin(script),
-      config: { permissionMode: 'bypassPermissions' as const, copyToWorktree: [] },
+      config: { ...DEFAULT_CONFIG, copyToWorktree: [] },
       settingsPath: join(root, 'settings.json'),
     },
   };
