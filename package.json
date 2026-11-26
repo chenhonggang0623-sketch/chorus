@@ -7,15 +7,25 @@
     "chorus": "./src/cli.ts"
   },
   "scripts": {
+    "build:web": "vite build web",
+    "dev:web": "vite web",
     "test": "node --test test/*.test.ts",
     "chorus": "node src/cli.ts"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.6",
-    "typescript": "^7.0.2"
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
-    "hono": "^4.13.22"
+    "hono": "^4.13.22",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }

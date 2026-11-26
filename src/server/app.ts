@@ -1,20 +1,27 @@
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Paths } from '../core/config.ts';
 import { formatBrief, parseBrief, validateBrief, type Brief } from '../core/brief.ts';
 import { describeConflicts, findConflicts } from '../core/conflicts.ts';
+import { listDrafts, insertDrafts, removeDraft, removeDrafts, updateDraft } from '../core/drafts.ts';
 import { git } from '../core/git.ts';
+import { buildSplitArgs } from '../core/launcher.ts';
 import { initialOffset, readChunk } from '../core/logstream.ts';
 import { mergeTask, precheckMerge } from '../core/merge.ts';
 import {
+  MAX_FIX_ATTEMPTS,
+  MAX_REWORK_ATTEMPTS,
   startAuditSession,
   startDevSession,
   stopSession,
   type OrchestratorDeps,
 } from '../core/orchestrator.ts';
+import { budgetVerdict } from '../core/budget.ts';
+import { buildSplitPrompt, parseSplit } from '../core/split.ts';
 import { createTask, getTask, type Task, type TaskStatus } from '../core/tasks.ts';
 import { createWorktree } from '../core/worktree.ts';
 
@@ -29,6 +36,26 @@ const STATUS_ORDER: TaskStatus[] = ['running', 'auditing'];
 
 function taskDirOf(deps: ServerDeps, id: string): string {
   return join(deps.paths.tasks, id);
+}
+
+/** A brief-only task counts as a confirmed 任务书 once this marker exists; without it the card is still a draft. */
+function confirmMarker(deps: ServerDeps, id: string): string {
+  return join(taskDirOf(deps, id), 'confirmed');
+}
+
+function isConfirmed(deps: ServerDeps, id: string): boolean {
+  try {
+    getTask(deps.db, id);
+    return true;
+  } catch {
+    return existsSync(confirmMarker(deps, id));
+  }
+}
+
+function setConfirmed(deps: ServerDeps, id: string, confirmed: boolean): void {
+  const marker = confirmMarker(deps, id);
+  if (confirmed) writeFileSync(marker, `${new Date().toISOString()}\n`);
+  else if (existsSync(marker)) rmSync(marker);
 }
 
 function readBriefIfAny(deps: ServerDeps, id: string): Brief | null {
@@ -51,6 +78,17 @@ function latestAudit(deps: ServerDeps, id: string): { verdict: string; ts: strin
   return row ?? null;
 }
 
+export type BoardColumn = 'draft' | 'running' | 'needAudit' | 'needsHuman' | 'readyToMerge' | 'merged';
+
+export function boardColumn(status: TaskStatus | 'draft', testStatus: 'pass' | 'fail' | null): BoardColumn {
+  if (status === 'draft') return 'draft';
+  if (status === 'merged') return 'merged';
+  if (status === 'pass') return 'readyToMerge';
+  if (status === 'blocked' || status === 'needs-human') return 'needsHuman';
+  if (status === 'running' && testStatus === 'pass') return 'needAudit';
+  return 'running';
+}
+
 export interface TaskView {
   id: string;
   status: TaskStatus | 'draft';
@@ -65,6 +103,10 @@ export interface TaskView {
   goal: string;
   testStatus: 'pass' | 'fail' | null;
   testAttempts: number;
+  reviewAttempts: number;
+  column: BoardColumn;
+  /** False for a brief-only task whose 任务书 has not been confirmed yet. */
+  confirmed: boolean;
 }
 
 function draftIds(deps: ServerDeps): string[] {
@@ -101,6 +143,9 @@ export function listTasks(deps: ServerDeps): TaskView[] {
       goal: brief?.goal ?? '',
       testStatus: task?.testStatus ?? null,
       testAttempts: task?.testAttempts ?? 0,
+      reviewAttempts: task?.reviewAttempts ?? 0,
+      column: boardColumn(task ? task.status : 'draft', task?.testStatus ?? null),
+      confirmed: task ? true : isConfirmed(deps, id),
     };
   });
 
@@ -114,14 +159,193 @@ export function listTasks(deps: ServerDeps): TaskView[] {
   });
 }
 
+function repoSummary(deps: ServerDeps): string {
+  const dirs = existsSync(deps.repo)
+    ? readdirSync(deps.repo, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules')
+        .map((entry) => entry.name)
+        .slice(0, 30)
+    : [];
+  const tasks = listTasks(deps)
+    .slice(0, 15)
+    .map((task) => `- ${task.id} (${task.status}) base=${task.base ?? '-'}: ${task.goal.split('\n')[0].slice(0, 80)}`);
+  return [
+    `Top-level directories: ${dirs.join(', ') || '(none)'}`,
+    'Existing tasks:',
+    tasks.join('\n') || '- none',
+  ].join('\n');
+}
+
+function runClaudeOnce(
+  deps: ServerDeps,
+  args: string[],
+  cwd: string,
+  timeoutMs = 5 * 60 * 1000,
+): Promise<{ stdout: string; stderr: string; code: number | null }> {
+  return new Promise((resolvePromise) => {
+    const child = spawn(deps.bin, args, { cwd });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolvePromise({ stdout, stderr, code });
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolvePromise({ stdout, stderr: String(err), code: null });
+    });
+  });
+}
+
+function runningCount(deps: ServerDeps): number {
+  return deps.registry.list().filter((session) => session.kind === 'dev').length;
+}
+
 export function createApp(deps: ServerDeps): Hono {
   const app = new Hono();
 
   app.get('/api/tasks', (c) => c.json({ tasks: listTasks(deps), running: deps.registry.list() }));
 
+  app.get('/api/overview', (c) => {
+    const tasks = listTasks(deps);
+    const columns: Record<BoardColumn, number> = {
+      draft: 0,
+      running: 0,
+      needAudit: 0,
+      needsHuman: 0,
+      readyToMerge: 0,
+      merged: 0,
+    };
+    for (const task of tasks) columns[task.column] += 1;
+    const budget = budgetVerdict(deps.config.budget, {
+      taskCostUsd: 0,
+      runCostUsd: deps.runCostUsd ?? 0,
+    });
+    return c.json({
+      columns,
+      concurrency: { running: runningCount(deps), max: deps.config.maxConcurrent },
+      runCostUsd: deps.runCostUsd ?? 0,
+      budget: { ...deps.config.budget, exceeded: budget.exceeded, paused: budget.paused, reasons: budget.reasons },
+      model: deps.config.model ?? null,
+      effort: deps.config.effort ?? null,
+    });
+  });
+
+  app.get('/api/inbox', (c) => {
+    const items: Array<{ id: string; kind: string; detail: string }> = [];
+    for (const task of listTasks(deps)) {
+      if (task.status === 'needs-human') {
+        items.push({ id: task.id, kind: 'needs-human', detail: 'needs a human decision' });
+      } else if (task.status === 'blocked') {
+        items.push({ id: task.id, kind: 'blocked', detail: 'audit blocked the change' });
+      } else if (
+        task.status === 'running' &&
+        task.testStatus === 'fail' &&
+        task.testAttempts >= MAX_FIX_ATTEMPTS
+      ) {
+        items.push({ id: task.id, kind: 'tests-failed', detail: 'tests still failing after repairs' });
+      }
+      if (task.reviewAttempts >= MAX_REWORK_ATTEMPTS && task.status === 'blocked') {
+        items.push({ id: task.id, kind: 'rework-exhausted', detail: 'rework budget used up' });
+      }
+    }
+    const budget = budgetVerdict(deps.config.budget, {
+      taskCostUsd: 0,
+      runCostUsd: deps.runCostUsd ?? 0,
+    });
+    for (const reason of budget.reasons) items.push({ id: '-', kind: 'budget', detail: reason });
+    return c.json({ items });
+  });
+
+  app.post('/api/split', async (c) => {
+    const body = (await c.req.json()) as { requirement?: string; file?: string };
+    let requirement = (body.requirement ?? '').trim();
+    if (!requirement && body.file) {
+      const path = join(deps.repo, body.file);
+      if (!existsSync(path)) return c.json({ ok: false, errors: [`no such file: ${body.file}`] }, 400);
+      requirement = readFileSync(path, 'utf8');
+    }
+    if (!requirement) return c.json({ ok: false, errors: ['empty requirement'] }, 400);
+
+    const prompt = buildSplitPrompt({
+      requirement,
+      repoSummary: repoSummary(deps),
+      maxBriefs: deps.config.split.maxBriefs,
+    });
+    const run = await runClaudeOnce(
+      deps,
+      buildSplitArgs({
+        prompt,
+        settingsPath: deps.settingsPath,
+        model: deps.config.model,
+        effort: 'low',
+      }),
+      deps.repo,
+    );
+    const { drafts, errors } = parseSplit(run.stdout, deps.config.split.maxBriefs);
+    if (drafts.length === 0) {
+      return c.json({ ok: false, errors, raw: run.stdout.slice(-4000) }, 422);
+    }
+    const created = insertDrafts(deps.db, drafts, body.file ? `file:${body.file}` : 'text');
+    return c.json({ ok: true, drafts: created, errors });
+  });
+
+  app.get('/api/drafts', (c) => c.json({ drafts: listDrafts(deps.db) }));
+
+  app.put('/api/drafts/:id', async (c) => {
+    const id = Number(c.req.param('id'));
+    const body = (await c.req.json()) as { taskId?: string; brief?: Brief; reason?: string };
+    if (!body.taskId || !body.brief) return c.json({ ok: false, errors: ['taskId and brief required'] }, 400);
+    const errors = validateBrief(body.brief);
+    if (errors.length > 0) return c.json({ ok: false, errors }, 400);
+    const updated = updateDraft(deps.db, id, { taskId: body.taskId, brief: body.brief, reason: body.reason });
+    if (!updated) return c.json({ ok: false, errors: [`no draft ${id}`] }, 404);
+    return c.json({ ok: true, draft: updated });
+  });
+
+  app.delete('/api/drafts/:id', (c) => {
+    const removed = removeDraft(deps.db, Number(c.req.param('id')));
+    return c.json({ ok: removed });
+  });
+
+  app.post('/api/drafts/save', async (c) => {
+    const body = (await c.req.json()) as { ids?: number[] };
+    const ids = body.ids ?? [];
+    if (ids.length === 0) return c.json({ ok: false, errors: ['no draft ids given'] }, 400);
+    const all = listDrafts(deps.db);
+    const picked = all.filter((draft) => ids.includes(draft.id));
+    if (picked.length !== ids.length) return c.json({ ok: false, errors: ['unknown draft id'] }, 404);
+
+    for (const draft of picked) {
+      const errors = validateBrief(draft.brief);
+      if (errors.length > 0) return c.json({ ok: false, errors: errors.map((e) => `${draft.taskId}: ${e}`) }, 400);
+    }
+    const conflicts = findConflicts(picked.map((d) => ({ id: d.taskId, allowedPaths: d.brief.allowedPaths })));
+    if (conflicts.length > 0) return c.json({ ok: false, errors: [describeConflicts(conflicts)] }, 409);
+
+    const existing = new Set(listTasks(deps).map((task) => task.id));
+    for (const draft of picked) {
+      if (existing.has(draft.taskId)) {
+        return c.json({ ok: false, errors: [`task ${draft.taskId} already exists`] }, 409);
+      }
+      mkdirSync(taskDirOf(deps, draft.taskId), { recursive: true });
+      writeFileSync(join(taskDirOf(deps, draft.taskId), 'brief.md'), formatBrief(draft.taskId, draft.brief));
+      setConfirmed(deps, draft.taskId, true);
+    }
+    removeDrafts(deps.db, ids);
+    return c.json({ ok: true, created: picked.map((d) => d.taskId) });
+  });
+
   app.put('/api/tasks/:id/brief', async (c) => {
     const id = c.req.param('id');
-    const body = (await c.req.json()) as Partial<Brief>;
+    const body = (await c.req.json()) as Partial<Brief> & { confirm?: boolean };
     const brief: Brief = {
       goal: body.goal ?? '',
       nonGoals: body.nonGoals ?? '',
@@ -136,7 +360,8 @@ export function createApp(deps: ServerDeps): Hono {
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
     mkdirSync(taskDirOf(deps, id), { recursive: true });
     writeFileSync(join(taskDirOf(deps, id), 'brief.md'), formatBrief(id, brief));
-    return c.json({ ok: true });
+    if (body.confirm !== undefined) setConfirmed(deps, id, body.confirm);
+    return c.json({ ok: true, confirmed: isConfirmed(deps, id) });
   });
 
   app.get('/api/tasks/:id', (c) => {
@@ -167,6 +392,7 @@ export function createApp(deps: ServerDeps): Hono {
       brief,
       task,
       status: task ? task.status : 'draft',
+      confirmed: task ? true : isConfirmed(deps, id),
       running: deps.registry.isRunning(id),
       audit: latestAudit(deps, id),
       diff,
@@ -232,6 +458,9 @@ export function createApp(deps: ServerDeps): Hono {
       }
       const briefErrors = validateBrief(brief);
       if (briefErrors.length > 0) errors.push(...briefErrors.map((e) => `${id}: ${e}`));
+      if (!isConfirmed(deps, id)) {
+        errors.push(`${id} 的任务书还是草稿；先在编辑界面点「保存为任务书」`);
+      }
       briefs.set(id, brief);
     }
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
@@ -241,6 +470,20 @@ export function createApp(deps: ServerDeps): Hono {
     );
     if (conflicts.length > 0) {
       return c.json({ ok: false, errors: [describeConflicts(conflicts)] }, 409);
+    }
+
+    const available = deps.config.maxConcurrent - runningCount(deps);
+    const toStart = [...briefs.keys()].filter((id) => !deps.registry.isRunning(id));
+    if (toStart.length > available) {
+      return c.json(
+        {
+          ok: false,
+          errors: [
+            `concurrency limit reached: ${runningCount(deps)} running, max ${deps.config.maxConcurrent}; asked to start ${toStart.length}`,
+          ],
+        },
+        409,
+      );
     }
 
     const started: string[] = [];
@@ -333,13 +576,32 @@ export function createApp(deps: ServerDeps): Hono {
     }
   });
 
-  app.get('/', (c) => c.html(readFileSync(join(WEB_ROOT, 'index.html'), 'utf8')));
-  app.get('/app.js', (c) => c.body(readFileSync(join(WEB_ROOT, 'app.js'), 'utf8'), 200, {
-    'Content-Type': 'text/javascript; charset=utf-8',
-  }));
-  app.get('/styles.css', (c) => c.body(readFileSync(join(WEB_ROOT, 'styles.css'), 'utf8'), 200, {
-    'Content-Type': 'text/css; charset=utf-8',
-  }));
+  const distRoot = join(WEB_ROOT, 'dist');
+  const contentType = (path: string): string => {
+    if (path.endsWith('.js')) return 'text/javascript; charset=utf-8';
+    if (path.endsWith('.css')) return 'text/css; charset=utf-8';
+    if (path.endsWith('.svg')) return 'image/svg+xml';
+    if (path.endsWith('.woff2')) return 'font/woff2';
+    return 'text/html; charset=utf-8';
+  };
+
+  app.get('/assets/*', (c) => {
+    const rel = c.req.path.replace(/^\/assets\//, '');
+    const file = join(distRoot, 'assets', rel);
+    if (!file.startsWith(join(distRoot, 'assets')) || !existsSync(file)) return c.notFound();
+    return c.body(readFileSync(file), 200, { 'Content-Type': contentType(file) });
+  });
+
+  app.get('/', (c) => {
+    const index = join(distRoot, 'index.html');
+    if (!existsSync(index)) {
+      return c.html(
+        '<!doctype html><meta charset="utf-8"><body style="font-family:system-ui;padding:2rem">' +
+          '<h1>Chorus</h1><p>前端还没构建。运行 <code>npm run build:web</code> 后刷新。</p></body>',
+      );
+    }
+    return c.html(readFileSync(index, 'utf8'));
+  });
 
   return app;
 }

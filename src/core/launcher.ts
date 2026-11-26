@@ -109,6 +109,30 @@ export function buildResumeArgs(input: {
   ];
 }
 
+/** One-shot read-only call that turns a requirement into brief drafts. */
+export function buildSplitArgs(input: {
+  prompt: string;
+  settingsPath: string;
+  model?: string;
+  effort?: string;
+}): string[] {
+  return [
+    '-p',
+    input.prompt,
+    '--permission-mode',
+    'plan',
+    '--permission-prompts',
+    'none',
+    '--output-format',
+    'json',
+    '--settings',
+    input.settingsPath,
+    ...modelFlags({ model: input.model, effort: input.effort }),
+    '--allowedTools',
+    'Read,Glob,Grep',
+  ];
+}
+
 export function buildAuditArgs(input: {
   prompt: string;
   settingsPath: string;
@@ -133,6 +157,26 @@ export function buildAuditArgs(input: {
     '--allowedTools',
     AUDIT_TOOLS,
   ];
+}
+
+/** Prompt for the automatic rework after a BLOCK verdict. */
+export function buildReworkPrompt(
+  brief: Brief,
+  task: { id: string; branch: string },
+  findings: string,
+): string {
+  return `${buildAgentPrompt(brief, task)}
+
+## This is a rework pass after a failed audit
+The auditor blocked this change. Fix every blocker it listed, keep the change inside the allowed paths, re-run the test command, and commit only source and config files.
+
+Audit findings:
+\`\`\`
+${findings}
+\`\`\`
+
+Finish by rewriting result.md with what you changed and the fresh test evidence.
+`;
 }
 
 /** Prompt for the automatic repair pass: same contract, plus the failing test output. */

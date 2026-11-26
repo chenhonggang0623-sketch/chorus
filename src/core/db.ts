@@ -7,6 +7,7 @@ const MIGRATIONS: Array<{ column: string; sql: string }> = [
   { column: 'last_activity_at', sql: 'ALTER TABLE tasks ADD COLUMN last_activity_at TEXT' },
   { column: 'test_status', sql: 'ALTER TABLE tasks ADD COLUMN test_status TEXT' },
   { column: 'test_attempts', sql: 'ALTER TABLE tasks ADD COLUMN test_attempts INTEGER NOT NULL DEFAULT 0' },
+  { column: 'review_attempts', sql: 'ALTER TABLE tasks ADD COLUMN review_attempts INTEGER NOT NULL DEFAULT 0' },
 ];
 
 function migrate(db: DatabaseSync): void {
@@ -39,6 +40,13 @@ export function openDb(path: string): DatabaseSync {
       ts TEXT NOT NULL,
       type TEXT NOT NULL,
       payload TEXT
+    );
+    CREATE TABLE IF NOT EXISTS drafts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      source TEXT,
+      created_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS audits (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

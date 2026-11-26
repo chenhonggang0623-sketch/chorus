@@ -23,6 +23,7 @@ export interface Task {
   lastActivityAt: string | null;
   testStatus: 'pass' | 'fail' | null;
   testAttempts: number;
+  reviewAttempts: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -63,6 +64,7 @@ interface TaskRow {
   last_activity_at: string | null;
   test_status: 'pass' | 'fail' | null;
   test_attempts: number | null;
+  review_attempts: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -82,6 +84,7 @@ function rowToTask(row: TaskRow): Task {
     lastActivityAt: row.last_activity_at ?? null,
     testStatus: row.test_status ?? null,
     testAttempts: row.test_attempts ?? 0,
+    reviewAttempts: row.review_attempts ?? 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -159,6 +162,14 @@ export function bumpTestAttempts(db: DatabaseSync, id: string): number {
     id,
   );
   return getTask(db, id).testAttempts;
+}
+
+export function bumpReviewAttempts(db: DatabaseSync, id: string): number {
+  db.prepare('UPDATE tasks SET review_attempts = review_attempts + 1, updated_at = ? WHERE id = ?').run(
+    new Date().toISOString(),
+    id,
+  );
+  return getTask(db, id).reviewAttempts;
 }
 
 export function markStarted(db: DatabaseSync, id: string): void {
