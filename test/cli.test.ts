@@ -110,7 +110,7 @@ test('new launches a session and records it', () => {
   mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
   writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
 
-  const r = chorus(repo, bin, 'new', 't1');
+  const r = chorus(repo, bin, 'new', 't1', '--confirm');
   assert.equal(r.status, 0, r.stderr);
 
   const db = join(repo, '.chorus', 'state.db');
@@ -126,6 +126,7 @@ test('new launches a session and records it', () => {
   assert.equal(row.status, 'running');
   assert.equal(row.session_id, 'sess-1');
   assert.equal(existsSync(join(repo, '.chorus', 'worktrees', 't1', 'a.txt')), true);
+  assert.equal(existsSync(join(repo, '.chorus', 'tasks', 't1', 'confirmed')), true, '--confirm writes the marker');
 });
 
 test('new copies project config into the worktree and runs in bypass mode', () => {
@@ -140,7 +141,7 @@ test('new copies project config into the worktree and runs in bypass mode', () =
   const argsLog = join(repo, 'args.log');
   process.env.CHORUS_ARGS_LOG = argsLog;
 
-  const r = chorus(repo, bin, 'new', 't1');
+  const r = chorus(repo, bin, 'new', 't1', '--confirm');
   delete process.env.CHORUS_ARGS_LOG;
 
   assert.equal(r.status, 0, r.stderr);
@@ -162,13 +163,30 @@ test('new rejects a brief with missing fields', () => {
   assert.match(r.stderr, /missing field/);
 });
 
+test('new refuses a draft brief until it is confirmed', () => {
+  const repo = makeRepo();
+  const bin = fakeClaude();
+  assert.equal(chorus(repo, bin, 'init').status, 0);
+  mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
+  writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
+
+  const draft = chorus(repo, bin, 'new', 't1');
+  assert.notEqual(draft.status, 0);
+  assert.match(draft.stderr, /草稿/);
+  assert.equal(existsSync(join(repo, '.chorus', 'worktrees', 't1')), false);
+
+  writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'confirmed'), 'ok\n');
+  const confirmed = chorus(repo, bin, 'new', 't1');
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+});
+
 test('audit refuses a branch with no commits', () => {
   const repo = makeRepo();
   const bin = fakeClaude();
   assert.equal(chorus(repo, bin, 'init').status, 0);
   mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
   writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
-  assert.equal(chorus(repo, bin, 'new', 't1').status, 0);
+  assert.equal(chorus(repo, bin, 'new', 't1', '--confirm').status, 0);
 
   const r = chorus(repo, bin, 'audit', 't1');
 
@@ -196,7 +214,7 @@ test('merge refuses a branch that committed result.md', () => {
   assert.equal(chorus(repo, bin, 'init').status, 0);
   mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
   writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
-  assert.equal(chorus(repo, bin, 'new', 't1').status, 0);
+  assert.equal(chorus(repo, bin, 'new', 't1', '--confirm').status, 0);
 
   const wt = join(repo, '.chorus', 'worktrees', 't1');
   writeFileSync(join(wt, 'a.txt'), 'base\nfeature\n');
@@ -218,7 +236,7 @@ test('audit, status and merge carry a task to merged', () => {
   assert.equal(chorus(repo, bin, 'init').status, 0);
   mkdirSync(join(repo, '.chorus', 'tasks', 't1'), { recursive: true });
   writeFileSync(join(repo, '.chorus', 'tasks', 't1', 'brief.md'), BRIEF);
-  assert.equal(chorus(repo, bin, 'new', 't1').status, 0);
+  assert.equal(chorus(repo, bin, 'new', 't1', '--confirm').status, 0);
 
   const wt = join(repo, '.chorus', 'worktrees', 't1');
   writeFileSync(join(wt, 'a.txt'), 'base\nfeature\n');

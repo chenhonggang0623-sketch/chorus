@@ -92,12 +92,12 @@ $EDITOR .chorus/tasks/user-pagination/brief.md
 
 `test command` 要能在这个仓库直接跑。基线本来就红的测试必须缩范围（例如 Maven 用 `-Dtest=XxxTest`），否则测试门禁永远不会绿。
 
-草稿与任务书用 `.chorus/tasks/<id>/confirmed` 标记区分：控制台只允许启动确认过的任务；「存为草稿」留在待启动，随时可以再改。
+草稿与任务书用 `.chorus/tasks/<id>/confirmed` 标记区分，控制台和 `chorus new` 共用这一个标记：没有标记的任务书启动会被拒绝。「存为草稿」留在待启动，随时可以再改；命令行确认并启动用 `chorus new <id> --confirm`。
 
 ## 6. 跑一轮
 
 ```bash
-chorus new t1      # 建 worktree + 起后台会话
+chorus new t1 --confirm   # 确认任务书 + 建 worktree + 起后台会话
 chorus status      # 看板；--report 出墙钟与人工介入次数
 chorus audit t1    # 只读审计，写 audit.md
 chorus merge t1    # PASS 后本地 --no-ff 合并
@@ -185,7 +185,6 @@ needs-human → running | auditing | merged（人工处置后重跑）
 ## 11. 已知限制
 
 - `src/web/dist` 不入库：克隆后必须 `npm run build:web` 才能用控制台。
-- 命令行的 `chorus new` **不**检查 `confirmed` 标记（控制台会检查）。页面里存成草稿的任务，命令行能直接起来。
 - 从桌面 App 的 Bash 工具启动，会话报 `Not logged in`，见前置条件。
 - 后台会话可能忽略 bypass 请求（日志出现 "Bypass permissions was requested at launch and ignored"）。此时在 `~/.claude/settings.json` 加 `"skipDangerousModePermissionPrompt": true`，或把 `permissionMode` 改成 `acceptEdits`。
 - 审计用 plan 模式只读运行；模型没输出首行 `VERDICT: PASS|BLOCK` 时任务转 `needs-human`。
