@@ -16,6 +16,7 @@ import {
 import { openDb } from './core/db.ts';
 import { createTask, getTask, setSessionId, transition } from './core/tasks.ts';
 import { parseBrief, validateBrief } from './core/brief.ts';
+import { hasConfirmMarker, setConfirmMarker } from './core/confirm.ts';
 import { createWorktree } from './core/worktree.ts';
 import {
   buildAgentArgs,
@@ -58,10 +59,16 @@ function readBrief(paths: Paths, id: string) {
   return brief;
 }
 
-async function cmdNew(id: string | undefined): Promise<void> {
-  if (!id) die('usage: chorus new <task-id>');
+async function cmdNew(id: string | undefined, flags: string[] = []): Promise<void> {
+  if (!id) die('usage: chorus new <task-id> [--confirm]');
   const { repo, paths } = setup();
   const brief = readBrief(paths, id);
+  if (flags.includes('--confirm')) setConfirmMarker(paths.tasks, id, true);
+  if (!hasConfirmMarker(paths.tasks, id)) {
+    die(
+      `${id} 的任务书还是草稿；先在页面里点「保存为任务书」，或者确认无误后运行 chorus new ${id} --confirm`,
+    );
+  }
   const db = openDb(paths.db);
   const dir = taskDir(paths, id);
   const lock = acquireLock(join(dir, 'task.lock'));
@@ -266,7 +273,7 @@ async function main(): Promise<void> {
       cmdInit();
       break;
     case 'new':
-      await cmdNew(rest[0]);
+      await cmdNew(rest[0], rest.slice(1));
       break;
     case 'status':
       cmdStatus(rest.includes('--report'));

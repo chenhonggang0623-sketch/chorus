@@ -1,11 +1,12 @@
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Paths } from '../core/config.ts';
 import { formatBrief, parseBrief, validateBrief, type Brief } from '../core/brief.ts';
+import { hasConfirmMarker, setConfirmMarker } from '../core/confirm.ts';
 import { describeConflicts, findConflicts } from '../core/conflicts.ts';
 import { listDrafts, insertDrafts, removeDraft, removeDrafts, updateDraft } from '../core/drafts.ts';
 import { git } from '../core/git.ts';
@@ -38,24 +39,18 @@ function taskDirOf(deps: ServerDeps, id: string): string {
   return join(deps.paths.tasks, id);
 }
 
-/** A brief-only task counts as a confirmed 任务书 once this marker exists; without it the card is still a draft. */
-function confirmMarker(deps: ServerDeps, id: string): string {
-  return join(taskDirOf(deps, id), 'confirmed');
-}
-
+/** A brief-only task counts as a confirmed 任务书 once the marker exists; without it the card is still a draft. */
 function isConfirmed(deps: ServerDeps, id: string): boolean {
   try {
     getTask(deps.db, id);
     return true;
   } catch {
-    return existsSync(confirmMarker(deps, id));
+    return hasConfirmMarker(deps.paths.tasks, id);
   }
 }
 
 function setConfirmed(deps: ServerDeps, id: string, confirmed: boolean): void {
-  const marker = confirmMarker(deps, id);
-  if (confirmed) writeFileSync(marker, `${new Date().toISOString()}\n`);
-  else if (existsSync(marker)) rmSync(marker);
+  setConfirmMarker(deps.paths.tasks, id, confirmed);
 }
 
 function readBriefIfAny(deps: ServerDeps, id: string): Brief | null {

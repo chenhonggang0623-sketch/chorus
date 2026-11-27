@@ -122,13 +122,19 @@ result.md：改动摘要、测试命令与输出、遗留问题。
 ## 4. 跑第一个任务
 
 ```bash
-chorus new user-pagination
+chorus new user-pagination --confirm
 # started user-pagination branch=orch/user-pagination pid=12345 session=4c04...
+```
+
+`--confirm` 把这份 brief 标记成已确认的任务书（写 `.chorus/tasks/<id>/confirmed`），与控制台的「保存为任务书」是同一个标记。不确认直接跑会拒绝：
+
+```
+user-pagination 的任务书还是草稿；先在页面里点「保存为任务书」，或者确认无误后运行 chorus new user-pagination --confirm
 ```
 
 `new` 依次做：
 
-1. 校验 brief 八字段与路径白名单
+1. 校验 brief 八字段与路径白名单，并确认这份 brief 已确认
 2. 从 `base` 建分支 `orch/<id>` 和 worktree `.chorus/worktrees/<id>`
 3. 后台启动 `claude -p`（headless、acceptEdits、权限提示一律拒绝）
 4. 等最多 60 秒抓取 session id 写入数据库，状态转 `running`
@@ -340,7 +346,7 @@ brief 少字段。goal、allowed paths、acceptance、test command、base、deli
 ## 13. 每日工作流清单
 
 1. 拆任务：每个任务一份 brief，确认 allowed paths 两两不相交
-2. `chorus new <id>` × 2-3
+2. `chorus new <id> --confirm` × 2-3
 3. 干活期间 `chorus status` 看状态，不要盯日志
 4. 会话结束 → `chorus audit <id>`
 5. `BLOCK` → 读 `audit.md` → `chorus resume <id>` → 再审计
