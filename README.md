@@ -1,137 +1,136 @@
-# chorus
+# Chorus
 
-轻量并行开发编排器。一个任务一个 git worktree，一个任务一个 Claude Code 会话；需求分析、方案、开发、自测都在会话内完成；全部完成后由一个只读审计会话统一审计，人工只负责拆任务、解冲突和 blocker 决策。
+本地并行开发台。一个任务一个 git worktree、一个 headless Claude Code 会话；任务做完，服务器自己跑测试，绿了才允许只读审计会话挑毛病，过了再本地 `--no-ff` 合并。人只负责三件事：拆任务、解决冲突、blocker 决策。
 
-不提供控制面、数据库服务、组织架构、预算系统或可视化 DAG。状态存在仓库内的 SQLite 文件里。
+没有控制面、数据库服务、组织架构、可视化 DAG。状态存在仓库内的一个 SQLite 文件里。
 
-## 前置条件
+- 网页控制台（React）：看板、需求拆解、实时对话流、Inbox
+- 命令行：`init / new / status / audit / merge / resume / serve`
 
-- Claude Code CLI（`claude`，验证过 2.1.330）
-- Node.js 24+（原生运行 `.ts`，`node:sqlite` 内置）
+完整教程见 [docs/tutorial.md](docs/tutorial.md)。
+
+---
+
+## 1. 前置条件
+
+- Node.js 24+（直接运行 `.ts`，内置 `node:sqlite`）
+- Claude Code CLI（`claude`，验证过 2.1.330），已登录
 - git 2.x
-- 目标仓库已初始化并至少有一个提交
+- 目标仓库已初始化，且至少有一个提交
 
-完整使用教程见 [docs/tutorial.md](docs/tutorial.md)：心智模型、第一个任务、并行 3 任务、返工、冲突处理、权限契约、常见问题。
+**所有 chorus 命令都要在普通终端里跑。** 从 Claude Code 桌面 App 的 Bash 工具里启动时，会话会报 `Not logged in`：macOS 把 node 子进程的 keychain 访问归因到宿主进程，拿不到凭据。同一个命令在终端里正常。
 
-## 快速开始
-
-在目标仓库根目录执行：
+## 2. 装 chorus
 
 ```bash
-node /path/to/chorus/src/cli.ts init
+git clone https://github.com/chenhonggang0623-sketch/chorus.git
+cd chorus
+npm install
+npm run build:web
 ```
 
-`init` 会创建 `.chorus/`（并写入 `.gitignore`）、初始化 `state.db`、生成 `agent-settings.json`（权限白名单/黑名单 + Stop hook）和 `config.json`（`permissionMode`、模型/思考程度与 worktree 复制清单）。
+`npm run build:web` 产出 `src/web/dist/`，被 gitignore，所以克隆后必须自己构建一次，否则控制台只会显示「前端还没构建」。服务端不需要构建。
 
-为每个任务准备 brief：
-
-```bash
-mkdir -p .chorus/tasks/t1
-cp /path/to/chorus/src/templates/brief.md .chorus/tasks/t1/brief.md
-$EDITOR .chorus/tasks/t1/brief.md
-```
-
-然后：
-
-```bash
-node src/cli.ts new t1        # 建 worktree + 启动后台会话
-node src/cli.ts status        # 看板
-node src/cli.ts audit t1      # 只读审计，写 audit.md
-node src/cli.ts merge t1      # 审计 PASS 后本地 --no-ff 合并
-node src/cli.ts resume t1     # 审计 BLOCK 后回原会话返工
-```
-
-并发建议 2-3 个任务。订阅额度是共享窗口，开太多会话互相挤。
-
-## 网页控制台
-
-```bash
-node src/cli.ts serve            # http://127.0.0.1:8787
-node src/cli.ts serve --port 9000 --host 0.0.0.0   # 对外绑定会打印警告
-node src/cli.ts serve --stop     # 关掉本仓库正在跑的控制台
-```
-
-`serve` 启动时把 `{pid, port, host, startedAt}` 写进 `.chorus/serve.json`；`serve --stop` 读这个文件发 `SIGTERM`，服务器在退出前先杀掉它管的会话，然后删除该文件。pid 已死时会清掉过期文件并告诉你。
-
-前端是 React + Vite + Tailwind，构建产物在 `src/web/dist`，由 `serve` 直接托管。改了前端要 `npm run build:web`；开发时 `npm run dev:web` 起在 5273 并把 `/api` 代理到 8787。
-
-页面里能做的事：
-
-- **看板**：待启动 / 进行中 / 已完成 三列，卡片带状态点、测试状态、审计结论、花费；勾选多个任务一起启动
-- **需求拆解**：粘一段需求，一次模型调用拆成若干 brief 草稿；草稿可逐份编辑，整批保存前检查 allowed paths 两两不相交，冲突直接阻断
-- **手写 brief**：八字段表单，保存即写 `.chorus/tasks/<id>/brief.md`，文件仍是唯一真相
-- **任务视图**：左任务是状态点列表，中间实时对话流（思考折叠、工具调用与结果配对），右侧 diff / 审计报告 / 测试输出 / brief 四个标签
-- **Inbox**：只收 `needs-human`、审计 BLOCK、测试连续失败、返工用尽、预算告警
-- 启动 / 停止 / 审计 / 合并；顶栏显示并发占用、本轮花费、模型与档位
-
-**测试门禁**：开发会话结束后，服务器自己在 worktree 里跑 brief 的 test command（输出写 `.chorus/tasks/<id>/test.log`）。
-
-- 通过 → 记 `test_status=pass`，才允许审计
-- 失败 → 自动起一个修复会话（带上失败的测试输出，上限 2 次）；仍失败转 `needs-human`
-- 审计与合并都以最近一次测试为 `pass` 为前提；CLI 的 `audit` 同样受此门禁
-
-**审计 BLOCK 自动返工**：审计结论为 BLOCK 时，带着 `audit.md` 的 findings 自动起一次返工会话；再 BLOCK 转 `needs-human`。
-
-**预算与并发**（`.chorus/config.json`，默认都不设限）：
-
-```json
-{
-  "maxConcurrent": 3,
-  "split": { "maxBriefs": 4 },
-  "budget": { "perTaskUsd": null, "perRunUsd": null, "onExceed": "warn" }
-}
-```
-
-`onExceed: "warn"` 只提示；`"pause"` 超限后不再自动起修复/返工会话（人工启动不受限）。`maxConcurrent` 在看板顶栏显示为 `运行中/上限`，超出时整批启动会被拒绝。
-
-对话流通过 SSE 实时推送，先从 `session.log` 最近 512KB 开始，断线用字节偏移续传。关页面不影响会话。
-
-**服务器必须在终端里跑**，而且关掉终端就等于停掉所有在跑的会话——页面不是常驻服务，没有 daemon 化。
-
-## 端到端演练
-
-在普通终端（不要在 agent 会话里）运行：
+冒烟（可选，同样在终端里）：
 
 ```bash
 ./scripts/e2e.sh
 ```
 
-脚本在 `/tmp/chorus-e2e` 建临时仓库，跑完 new → audit → merge 全流程。
+在 `/tmp/chorus-e2e` 建临时仓库跑完整链路：起会话 → 提交 → 审计 → 合并。看到 `VERDICT: PASS` 与 `merged t1 into dev-ai` 就说明环境正常。
 
-## 目录布局
+## 3. 在目标仓库里初始化
 
-```
-.chorus/
-  state.db                  SQLite（tasks / events / audits）
-  agent-settings.json       会话权限与 hook
-  tasks/<id>/
-    brief.md                你手写的任务书
-    result.md               会话交付：改动摘要 + 测试证据
-    audit.md                审计报告
-    progress.md             Stop hook 追加的进度
-    session.log             会话输出（stream-json）
-    task.lock               防双开
-  worktrees/<id>/           每个任务的 git worktree
+```bash
+cd /path/to/your-repo
+node /path/to/chorus/src/cli.ts init
 ```
 
-## 状态机
+可重复执行，做五件事：
 
-`queued → running → auditing → pass|blocked → merged`，任何阶段可转 `needs-human`。
-事件只追加到 `events` 表；`status --report` 输出墙钟与人工介入次数。
+1. 建 `.chorus/{tasks,worktrees}` 与 `state.db`
+2. 生成 `.chorus/agent-settings.json`：会话权限 allow/deny + Stop hook
+3. 生成 `.chorus/config.json`：权限模式、模型、并发、预算
+4. 把 `.chorus/` 写进仓库 `.gitignore`
+5. 不碰你原有的 `.claude/` 配置
 
-## 与真实使用等价
+加个 alias：
 
-会话是普通 `claude -p`，默认继承你的全局 settings、hooks、插件、CLAUDE.md、skills 和 MCP servers。此外 `new` 会把仓库根下这些 **untracked 项目配置**复制进 worktree（清单在 `.chorus/config.json` 的 `copyToWorktree`）：
+```bash
+alias chorus="node /path/to/chorus/src/cli.ts"
+```
+
+## 4. 起控制台
+
+```bash
+cd /path/to/your-repo
+chorus serve                # http://127.0.0.1:8787
+chorus serve --port 9000
+chorus serve --host 0.0.0.0 # 对外绑定会打印警告：控制台没有认证
+chorus serve --stop         # 停掉本仓库的控制台
+```
+
+`serve` 把 `{pid, port, host, startedAt}` 写进 `.chorus/serve.json`；`--stop` 读这个文件发 `SIGTERM`，服务器退出前先杀掉它管的会话，再删状态文件。pid 已死就清掉过期文件并告诉你，不会误杀别的进程。
+
+**服务器是终端里的前台进程。关掉终端等于停掉所有在跑的会话**，没有 daemon 化。关浏览器页面不影响会话。
+
+## 5. 写任务
+
+任务边界由你定，三种入口，产物都是同一个东西：`.chorus/tasks/<id>/brief.md`。文件是唯一真相。
+
+- **需求拆解**：粘一段需求，一次模型调用拆成若干 brief 草稿。草稿逐份编辑，整批保存前检查 allowed paths 两两不相交，冲突直接阻断。
+- **手写任务书**：八字段表单，保存即写文件。
+- **编辑器**：
+
+```bash
+mkdir -p .chorus/tasks/user-pagination
+cp /path/to/chorus/src/templates/brief.md .chorus/tasks/user-pagination/brief.md
+$EDITOR .chorus/tasks/user-pagination/brief.md
+```
+
+八字段，缺一个就拒绝启动：`goal`、`non-goals`、`allowed paths`、`acceptance`、`test command`、`base`、`deliverables`、`escalate when`。
+
+`test command` 要能在这个仓库直接跑。基线本来就红的测试必须缩范围（例如 Maven 用 `-Dtest=XxxTest`），否则测试门禁永远不会绿。
+
+草稿与任务书用 `.chorus/tasks/<id>/confirmed` 标记区分：控制台只允许启动确认过的任务；「存为草稿」留在待启动，随时可以再改。
+
+## 6. 跑一轮
+
+```bash
+chorus new t1      # 建 worktree + 起后台会话
+chorus status      # 看板；--report 出墙钟与人工介入次数
+chorus audit t1    # 只读审计，写 audit.md
+chorus merge t1    # PASS 后本地 --no-ff 合并
+chorus resume t1   # BLOCK 后回原会话返工
+```
+
+或者在页面上：**看板 → 勾选 → 启动选中**，之后点「审计」「合并」。
+
+自动化部分：
+
+| 环节 | 行为 |
+| --- | --- |
+| 开发 | 每个任务一个 worktree（`.chorus/worktrees/<id>/`）+ 一个 `claude -p`，输出实时推到页面 |
+| 测试门禁 | 会话退出后服务器自己跑 brief 的 test command，输出写 `test.log` |
+| 自动修复 | 测试失败就带失败输出起修复会话，上限 2 次；仍失败转 `needs-human` |
+| 审计 | 仅当最近一次测试为 `pass`；只读会话写 `audit.md`，首行 `VERDICT: PASS\|BLOCK` |
+| 自动返工 | 审计 `BLOCK` 就带 findings 起一次返工会话；再 BLOCK 转 `needs-human` |
+| 合并 | 仅当测试 `pass` 且审计 `PASS`；拒绝已提交 `result.md` 的分支 |
+
+## 7. 状态机
 
 ```
-.claude/  CLAUDE.md  AGENTS.md  .mcp.json  .env  .env.local
+queued → running → auditing → pass | blocked → merged
+任意状态 → needs-human
+blocked → running（返工）
+needs-human → running | auditing | merged（人工处置后重跑）
 ```
 
-`.claude/worktrees` 与 `.git` 永远不复制。项目级 skills、本地 settings、项目 MCP 因此与主检出行为一致。
+事件只追加到 `events` 表。审计与开发默认同模型，盲区同源，重要任务建议人工过一遍 `audit.md`。
 
-## 模型与思考程度
+## 8. 配置
 
-`.chorus/config.json` 可以指定会话用的模型与思考程度，开发会话和审计会话分开配：
+`.chorus/config.json`，全部字段：
 
 ```json
 {
@@ -139,35 +138,76 @@ node src/cli.ts serve --stop     # 关掉本仓库正在跑的控制台
   "model": "group/ocg",
   "effort": "high",
   "auditEffort": "xhigh",
-  "copyToWorktree": [".claude", "CLAUDE.md", ".mcp.json"]
+  "maxConcurrent": 3,
+  "split": { "maxBriefs": 4 },
+  "budget": { "perTaskUsd": null, "perRunUsd": null, "onExceed": "warn" },
+  "copyToWorktree": [".claude", "CLAUDE.md", "AGENTS.md", ".mcp.json", ".env", ".env.local"]
 }
 ```
 
-- `model` 原样传给 `claude --model`，取值由你的模型路由决定（上面示例是 magpie 的模型组引用）。留空则用 CLI 默认模型。
-- `effort` 用于开发会话、`resume`；`auditEffort` 用于审计会话。合法值：`low`、`medium`、`high`、`xhigh`、`max`。留空则不传 `--effort`。
-- 非法值会被忽略并退回 CLI 默认，不会让任务启动失败。
+- `model` 原样传给 `claude --model`，取值由你的模型路由决定；留空用 CLI 默认。
+- `effort` 用于开发会话与 `resume`，`auditEffort` 用于审计会话。合法值 `low|medium|high|xhigh|max`，非法值被忽略并退回默认，不会让启动失败。
+- `permissionMode` 默认 `bypassPermissions`：headless 会话没人能回答权限弹窗。deny 规则仍然生效——`git push`、`git reset --hard`、`rm -rf` 照样被拦。改成 `acceptEdits` 可恢复保守模式。
+- `maxConcurrent`：同批启动上限，顶栏显示为 `运行中/上限`，超出整批拒绝。
+- `budget.onExceed`：`warn` 只提示；`pause` 超限后不再自动起修复/返工会话（人工启动不受限）。
+- `copyToWorktree`：把仓库根下这些 **untracked 项目配置**复制进 worktree，让项目级 skills、本地 settings、项目 MCP 与主检出行为一致。`.claude/worktrees` 与 `.git` 永远不复制。
 
-`permissionMode` 默认 `bypassPermissions`：headless 会话没人能回答权限弹窗，bypass 让 MCP/插件工具与真实交互式使用一致。deny 规则仍然生效——`git push`、`git reset --hard`、`rm -rf` 照样被拦（Claude Code 文档："a deny rule that matches the command blocks it"）。改成 `acceptEdits` 可恢复保守模式。
+## 9. 目录布局
 
-## 安全契约
+```
+.chorus/
+  state.db                 SQLite（tasks / events / audits / drafts）
+  config.json              权限、模型、并发、预算
+  agent-settings.json       会话权限与 Stop hook
+  serve.json               控制台 pid/端口
+  tasks/<id>/
+    brief.md                任务书
+    result.md               会话交付：改动摘要 + 测试证据
+    audit.md                审计报告
+    progress.md             Stop hook 追加的进度
+    session.log             会话输出（stream-json）
+    test.log                测试门禁的原始输出
+    task.lock               防双开
+    confirmed               草稿已确认可启动
+  worktrees/<id>/           每个任务的 git worktree
+```
 
-- deny（任何模式下都拦）：`git push`、`git reset --hard`、`rm -rf`。
-- 会话只提交改动的源码与配置文件；`result.md` 等产物一律不提交（prompt 合同明确禁止 `git add` 产物）。
-- `merge` 拒绝已提交 `result.md` 的分支；rebase 前会把 untracked 产物挪开、结束后还原。
-- 任务通过（`pass`）后可重新审计；合并冲突（`needs-human`）解决后可直接重跑 `merge`。
+## 10. 安全契约
+
+- deny（任何模式都拦）：`git push`、`git reset --hard`、`rm -rf`
+- 会话只提交改动的源码与配置文件；`result.md` 等产物一律不提交
+- `merge` 拒绝已提交 `result.md` 的分支；rebase 前把 untracked 产物挪开，结束后还原
+- brief 的 `allowed paths` 是白名单，审计会检查越界改动
 - bypass 模式不防提示注入，只在可信仓库、本机或隔离环境使用。Claude Code 文档原文："`bypassPermissions` offers no protection against prompt injection or unintended actions."
-- brief 的 allowed paths 是白名单；审计会检查越界改动。
-- v0.1 不推送任何东西；何时推给 CI 由你决定。
+- chorus 不推送任何东西；何时推给 CI 由你决定
+- 控制台没有认证，默认只绑 `127.0.0.1`；绑 `0.0.0.0` 前自己加防护
 
-## 已知限制
+## 11. 已知限制
 
-- `node:sqlite` 仍标记 experimental；若 API 变动，回退 `better-sqlite3` 只需改 `src/core/db.ts`。
+- `src/web/dist` 不入库：克隆后必须 `npm run build:web` 才能用控制台。
+- 命令行的 `chorus new` **不**检查 `confirmed` 标记（控制台会检查）。页面里存成草稿的任务，命令行能直接起来。
+- 从桌面 App 的 Bash 工具启动，会话报 `Not logged in`，见前置条件。
+- 后台会话可能忽略 bypass 请求（日志出现 "Bypass permissions was requested at launch and ignored"）。此时在 `~/.claude/settings.json` 加 `"skipDangerousModePermissionPrompt": true`，或把 `permissionMode` 改成 `acceptEdits`。
+- 审计用 plan 模式只读运行；模型没输出首行 `VERDICT: PASS|BLOCK` 时任务转 `needs-human`。
+- `node:sqlite` 仍标记 experimental；API 变动时回退 `better-sqlite3` 只改 `src/core/db.ts`。
 - 审计与开发默认同模型，盲区同源。
-- `claude --bg` 在未信任目录会被拒绝，因此后台会话走后台 `claude -p`。
-- 从 Claude Code 桌面 App 的 Bash 工具里启动 chorus，会话会报 `Not logged in`：macOS 把 node 子进程的 keychain 归因到宿主进程，拿不到凭据。请在普通终端运行 chorus 命令；同一个命令在终端里正常。
-- 审计使用 plan 模式只读运行；若模型未按要求输出首行 `VERDICT: PASS|BLOCK`，任务转 `needs-human`。
-- 后台会话可能忽略 bypass 请求（日志出现 "Bypass permissions was requested at launch and ignored"）。此时在 `~/.claude/settings.json` 加 `"skipDangerousModePermissionPrompt": true`，或把 `config.json` 的 `permissionMode` 改为 `acceptEdits`。
+- 不自动拆到「合并即上线」：拆任务、解决冲突、推送远端仍是人的活。
 
-## 路线
+## 12. 开发
 
-v0.2：同一核心库上加 HTTP 层与 Web 看板（TypeScript，Fastify/Hono + React）。
+```bash
+npm test            # node --test，全部单测
+npm run build:web   # 构建控制台到 src/web/dist
+npm run dev:web     # Vite 起在 5273，/api 代理到 8787
+./scripts/e2e.sh    # 临时仓库跑全链路
+```
+
+源码结构：
+
+| 路径 | 职责 |
+| --- | --- |
+| `src/core/` | 任务状态、worktree、会话启动、审计、合并、配置、预算、拆解、日志流 |
+| `src/server/` | Hono 应用、SSE 日志推送、pid 文件与启动入口 |
+| `src/web/` | 控制台构建产物（由 `serve` 托管） |
+| `web/` | 控制台源码：React 19 + Vite + Tailwind 4 |
+| `test/` | `node:test` 单测 |
