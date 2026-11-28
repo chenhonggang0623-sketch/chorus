@@ -48,7 +48,7 @@ function gitRepo(path: string): void {
   run(['commit', '-m', 'base']);
 }
 
-function harness(script: string, allowedPaths: string[] = ['src/**']) {
+function harness(script: string, allowedPaths: string[] = ['src/**'], testCommand = 'true') {
   const root = mkdtempSync(join(tmpdir(), 'chorus-orch-'));
   const db = openDb(join(root, 'state.db'));
   const taskDir = join(root, 'tasks');
@@ -56,7 +56,7 @@ function harness(script: string, allowedPaths: string[] = ['src/**']) {
   mkdirSync(join(taskDir, 't1'), { recursive: true });
   mkdirSync(join(worktrees, 't1'), { recursive: true });
   gitRepo(join(worktrees, 't1'));
-  createTask(db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths, testCommand: 'true' });
+  createTask(db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths, testCommand });
   const deps: OrchestratorDeps = {
     db,
     taskDir,
@@ -101,7 +101,7 @@ test('a dev session that dies without a result needs a human', async () => {
 });
 
 test('a failing test run starts a repair session and counts the attempt', async () => {
-  const h = harness(devScript);
+  const h = harness(devScript, undefined, 'exit 1');
   const failingBrief = { ...brief, testCommand: 'exit 1' };
   const { done } = startDevSession(h.deps, { id: 't1', brief: failingBrief, branch: 'orch/t1' });
   await done;
@@ -115,7 +115,7 @@ test('a failing test run starts a repair session and counts the attempt', async 
 });
 
 test('a failing test run gives up after the attempt cap', async () => {
-  const h = harness(devScript);
+  const h = harness(devScript, undefined, 'exit 1');
   const failingBrief = { ...brief, testCommand: 'exit 1' };
   const first = startDevSession(h.deps, { id: 't1', brief: failingBrief, branch: 'orch/t1' });
   await first.done;
@@ -194,7 +194,7 @@ async function waitForPhase(h: ReturnType<typeof harness>, phase: string, timeou
 }
 
 test('the concurrency slot stays busy while the tests run', async () => {
-  const h = harness(devScript);
+  const h = harness(devScript, undefined, 'sleep 1');
   const { done } = startDevSession(h.deps, {
     id: 't1',
     brief: { ...brief, testCommand: 'sleep 1' },
@@ -217,7 +217,7 @@ const argsScript = [
 ].join('\n');
 
 test('a repair session resumes the stored session id', async () => {
-  const h = harness(argsScript, ['src/**', 'args.log']);
+  const h = harness(argsScript, ['src/**', 'args.log'], 'false');
   const argsBrief = { ...brief, allowedPaths: ['src/**', 'args.log'], testCommand: 'false' };
   const { done } = startDevSession(h.deps, { id: 't1', brief: argsBrief, branch: 'orch/t1' });
   await done;
@@ -243,7 +243,7 @@ const missingSessionScript = [
 ].join('\n');
 
 test('a missing resume target retries once as a fresh session', async () => {
-  const h = harness(missingSessionScript, ['src/**', 'args.log', 'once']);
+  const h = harness(missingSessionScript, ['src/**', 'args.log', 'once'], 'test -f once || { touch once; exit 1; }');
   // args.log and the marker file are untracked, so the whitelist has to admit them.
   const onceBrief = {
     ...brief,
@@ -343,6 +343,8 @@ test('a repair session keeps the concurrency slot it replaced', async () => {
     [`sleep 0.5`, `echo '{"type":"system","session_id":"sess-9"}'`, `echo '{"type":"result","result":"done"}'`].join(
       '\n',
     ),
+    undefined,
+    'false',
   );
   const { done } = startDevSession(h.deps, { id: 't1', brief: { ...brief, testCommand: 'false' }, branch: 'orch/t1' });
   await done;
@@ -380,6 +382,8 @@ test('a repair session keeps its own session.pid', async () => {
     [`sleep 0.4`, `echo '{"type":"system","session_id":"sess-9"}'`, `echo '{"type":"result","result":"done"}'`].join(
       '\n',
     ),
+    undefined,
+    'false',
   );
   const { done } = startDevSession(h.deps, { id: 't1', brief: { ...brief, testCommand: 'false' }, branch: 'orch/t1' });
   await done;
@@ -434,7 +438,7 @@ test('session.pid exists while a session runs and is removed after it', async ()
 });
 
 test('a failing test after a stop does not start a repair session', async () => {
-  const h = harness(devScript);
+  const h = harness(devScript, undefined, 'sleep 0.4; exit 1');
   const { done } = startDevSession(h.deps, {
     id: 't1',
     brief: { ...brief, testCommand: 'sleep 0.4; exit 1' },

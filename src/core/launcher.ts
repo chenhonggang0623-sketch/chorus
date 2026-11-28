@@ -13,7 +13,9 @@ const ALLOWED_TOOLS = [
   'Bash(git commit *)',
 ].join(',');
 
-const DENIED_TOOLS = ['Bash(git push *)', 'Bash(git reset --hard *)', 'Bash(rm -rf *)'].join(',');
+// Same syntax as the agent settings in config.ts; a deny list in a syntax the CLI
+// does not parse is silently a no-op.
+const DENIED_TOOLS = ['Bash(git push:*)', 'Bash(git reset --hard:*)', 'Bash(rm -rf:*)'].join(',');
 
 const AUDIT_TOOLS = [
   'Read',

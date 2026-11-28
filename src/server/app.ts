@@ -22,6 +22,7 @@ import {
   startDevSession,
   stopSession,
   type OrchestratorDeps,
+  type SessionPhase,
 } from '../core/orchestrator.ts';
 import { budgetVerdict } from '../core/budget.ts';
 import { buildSplitPrompt, parseSplit } from '../core/split.ts';
@@ -80,13 +81,29 @@ function latestAudit(deps: ServerDeps, id: string): { verdict: string; ts: strin
 
 export type BoardColumn = 'draft' | 'running' | 'needAudit' | 'needsHuman' | 'readyToMerge' | 'merged';
 
-export function boardColumn(status: TaskStatus | 'draft', testStatus: 'pass' | 'fail' | null): BoardColumn {
+export function boardColumn(
+  status: TaskStatus | 'draft',
+  testStatus: 'pass' | 'fail' | null,
+  phase: SessionPhase | null = null,
+): BoardColumn {
   if (status === 'draft') return 'draft';
   if (status === 'merged') return 'merged';
   if (status === 'pass') return 'readyToMerge';
   if (status === 'blocked' || status === 'needs-human') return 'needsHuman';
-  if (status === 'running' && testStatus === 'pass') return 'needAudit';
+  // A session that is still writing code (or repairing) is running, even if the
+  // previous test run left test_status at pass.
+  if (status === 'running' && testStatus === 'pass' && phase !== 'session') return 'needAudit';
   return 'running';
+}
+
+/** Allowed paths of tasks that still own a branch; new tasks must not overlap them. */
+function activeScopes(deps: ServerDeps, exclude: string[]): Array<{ id: string; allowedPaths: string[] }> {
+  const rows = deps.db
+    .prepare("SELECT id, allowed_paths FROM tasks WHERE status IN ('queued', 'running', 'auditing', 'pass')")
+    .all() as Array<{ id: string; allowed_paths: string }>;
+  return rows
+    .filter((row) => !exclude.includes(row.id))
+    .map((row) => ({ id: row.id, allowedPaths: JSON.parse(row.allowed_paths) as string[] }));
 }
 
 export interface TaskView {
@@ -117,6 +134,7 @@ function draftIds(deps: ServerDeps): string[] {
 }
 
 export function listTasks(deps: ServerDeps): TaskView[] {
+  const sessions = new Map(deps.registry.list().map((session) => [session.taskId, session.phase]));
   const rows = deps.db.prepare('SELECT id FROM tasks').all() as Array<{ id: string }>;
   const known = new Set(rows.map((r) => r.id));
   const ids = [...known, ...draftIds(deps).filter((id) => !known.has(id))];
@@ -144,7 +162,7 @@ export function listTasks(deps: ServerDeps): TaskView[] {
       testStatus: task?.testStatus ?? null,
       testAttempts: task?.testAttempts ?? 0,
       reviewAttempts: task?.reviewAttempts ?? 0,
-      column: boardColumn(task ? task.status : 'draft', task?.testStatus ?? null),
+      column: boardColumn(task ? task.status : 'draft', task?.testStatus ?? null, sessions.get(id) ?? null),
       confirmed: task ? true : isConfirmed(deps, id),
     };
   });
@@ -336,7 +354,10 @@ export function createApp(deps: ServerDeps): Hono {
       const errors = validateBrief(draft.brief);
       if (errors.length > 0) return c.json({ ok: false, errors: errors.map((e) => `${draft.taskId}: ${e}`) }, 400);
     }
-    const conflicts = findConflicts(picked.map((d) => ({ id: d.taskId, allowedPaths: d.brief.allowedPaths })));
+    const conflicts = findConflicts([
+      ...picked.map((d) => ({ id: d.taskId, allowedPaths: d.brief.allowedPaths })),
+      ...activeScopes(deps, picked.map((d) => d.taskId)),
+    ]);
     if (conflicts.length > 0) return c.json({ ok: false, errors: [describeConflicts(conflicts)] }, 409);
 
     const existing = new Set(listTasks(deps).map((task) => task.id));
@@ -475,9 +496,10 @@ export function createApp(deps: ServerDeps): Hono {
     }
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
 
-    const conflicts = findConflicts(
-      [...briefs.entries()].map(([id, brief]) => ({ id, allowedPaths: brief.allowedPaths })),
-    );
+    const conflicts = findConflicts([
+      ...[...briefs.entries()].map(([id, brief]) => ({ id, allowedPaths: brief.allowedPaths })),
+      ...activeScopes(deps, [...briefs.keys()]),
+    ]);
     if (conflicts.length > 0) {
       return c.json({ ok: false, errors: [describeConflicts(conflicts)] }, 409);
     }
@@ -606,6 +628,7 @@ export function createApp(deps: ServerDeps): Hono {
         testCommand: task.testCommand,
         testLogPath: join(taskDirOf(deps, id), 'test.log'),
         allowedPaths: [...task.allowedPaths, ...deps.config.copyToWorktree],
+        testTimeoutMs: deps.config.testTimeoutMinutes * 60_000,
       });
       if (result.conflicts) return c.json({ ok: false, errors: ['merge conflicts; resolve manually'] }, 409);
       if (result.testFailed || result.baseMoved) {

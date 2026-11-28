@@ -85,6 +85,13 @@ test('buildAuditPrompt names the base branch so the auditor does not guess', () 
   assert.match(prompt, /base branch: dev-ai/);
 });
 
+test('a huge diff is truncated instead of blowing the argv limit', () => {
+  const diff = 'x'.repeat(300 * 1024);
+  const prompt = buildAuditPrompt({ brief, diff, testEvidence: 'ok', runsSummary: 'none' });
+  assert.match(prompt, /diff truncated at/);
+  assert.ok(Buffer.byteLength(prompt, 'utf8') < 350 * 1024);
+});
+
 test('extractResult unwraps the JSON envelope', () => {
   assert.equal(extractResult('{"type":"result","result":"hello"}'), 'hello');
   assert.equal(extractResult('plain text'), 'plain text');

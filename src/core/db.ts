@@ -56,6 +56,7 @@ export function openDb(path: string): DatabaseSync {
       verdict TEXT NOT NULL,
       report_path TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS events_task_type ON events (task_id, type);
   `);
   migrate(db);
   return db;
