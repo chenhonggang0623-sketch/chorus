@@ -109,6 +109,44 @@ export function buildResumeArgs(input: {
   ];
 }
 
+/**
+ * Arguments for a development pass. A repair or rework pass resumes the task's
+ * stored session so the model keeps the context it built up; a fresh task, and a
+ * retry after a missing session, start clean.
+ */
+export function buildDevArgs(input: {
+  brief: Brief;
+  task: { id: string; branch: string };
+  fixFailure?: string;
+  reworkFindings?: string;
+  resumeSessionId?: string | null;
+  settingsPath: string;
+  testCommand: string;
+  permissionMode: PermissionMode;
+  model?: string;
+  effort?: string;
+}): string[] {
+  const resumed = Boolean(input.resumeSessionId);
+  const prompt = input.reworkFindings
+    ? buildReworkPrompt(input.brief, input.task, input.reworkFindings, resumed)
+    : input.fixFailure
+      ? buildFixPrompt(input.brief, input.task, input.fixFailure, resumed)
+      : buildAgentPrompt(input.brief, input.task);
+
+  const common = {
+    prompt,
+    settingsPath: input.settingsPath,
+    outputFormat: 'stream-json' as const,
+    testCommand: input.testCommand,
+    permissionMode: input.permissionMode,
+    model: input.model,
+    effort: input.effort,
+  };
+  return resumed
+    ? buildResumeArgs({ ...common, sessionId: input.resumeSessionId! })
+    : buildAgentArgs(common);
+}
+
 /** One-shot read-only call that turns a requirement into brief drafts. */
 export function buildSplitArgs(input: {
   prompt: string;
@@ -164,7 +202,21 @@ export function buildReworkPrompt(
   brief: Brief,
   task: { id: string; branch: string },
   findings: string,
+  resumed = false,
 ): string {
+  if (resumed) {
+    return `## Rework pass (same session)
+The auditor blocked this change. You already have this task's context in this session; do not re-read the whole repository.
+Fix every blocker below, keep the change inside the allowed paths (${brief.allowedPaths.join(', ')}), re-run \`${brief.testCommand}\`, and commit only source and config files.
+
+Audit findings:
+\`\`\`
+${findings}
+\`\`\`
+
+Finish by rewriting result.md with what you changed and the fresh test evidence.
+`;
+  }
   return `${buildAgentPrompt(brief, task)}
 
 ## This is a rework pass after a failed audit
@@ -184,7 +236,21 @@ export function buildFixPrompt(
   brief: Brief,
   task: { id: string; branch: string },
   failure: string,
+  resumed = false,
 ): string {
+  if (resumed) {
+    return `## Repair pass (same session)
+The test command failed after your last pass. You already have this task's context in this session; do not re-read the whole repository.
+Fix the cause, stay inside the allowed paths (${brief.allowedPaths.join(', ')}), re-run \`${brief.testCommand}\`, and commit only source and config files.
+
+Last failure output (tail):
+\`\`\`
+${failure}
+\`\`\`
+
+Finish by rewriting result.md with what changed and the fresh test evidence.
+`;
+  }
   return `${buildAgentPrompt(brief, task)}
 
 ## This is a repair pass

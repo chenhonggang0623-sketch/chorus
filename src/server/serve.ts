@@ -5,6 +5,7 @@ import { openDb } from '../core/db.ts';
 import { SessionRegistry } from '../core/orchestrator.ts';
 import { createApp, type ServerDeps } from './app.ts';
 import { removeServeState, writeServeState } from './pidfile.ts';
+import { pollOrphans, reconcileTasks } from './recovery.ts';
 
 const BIN = process.env.CHORUS_CLAUDE_BIN ?? 'claude';
 
@@ -36,6 +37,13 @@ export function serveStatePath(repo: string): string {
 
 export function startServer(options: ServeOptions): { deps: ServerDeps; close: () => void } {
   const deps = buildDeps(options.repo);
+  // A killed server leaves its sessions running; adopt them before serving so the
+  // board never shows a task as running with nothing behind it.
+  let orphans = reconcileTasks(deps);
+  const reaper = setInterval(() => {
+    orphans = pollOrphans(deps, orphans);
+  }, 5_000);
+  reaper.unref();
   const app = createApp(deps);
   const statePath = serveStatePath(options.repo);
   const server = serve({ fetch: app.fetch, hostname: options.host, port: options.port }, (info) => {
@@ -51,6 +59,7 @@ export function startServer(options: ServeOptions): { deps: ServerDeps; close: (
     console.log('  closing this terminal stops every running session too');
   });
   const close = () => {
+    clearInterval(reaper);
     deps.registry.stopAll();
     removeServeState(statePath);
     server.close();

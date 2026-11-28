@@ -27,23 +27,61 @@ test('parseVerdict reads a verdict inside the JSON envelope', () => {
 test('parseVerdict returns null when no verdict exists', () => {
   assert.equal(parseVerdict('looks fine to me'), null);
   assert.equal(parseVerdict('VERDICT: MAYBE'), null);
+  assert.equal(parseVerdict('VERDICT: PASSING'), null);
+  assert.equal(parseVerdict('VERDICT: BLOCKED'), null);
+});
+
+test('parseVerdict tolerates markdown around the verdict line', () => {
+  assert.equal(parseVerdict('**VERDICT: PASS**\nall good'), 'PASS');
+  assert.equal(parseVerdict('VERDICT: PASS — reasons below'), 'PASS');
+  assert.equal(parseVerdict('- VERDICT: BLOCK\nfound a race'), 'BLOCK');
+  assert.equal(parseVerdict('VERDICT：PASS'), 'PASS');
+  assert.equal(parseVerdict('> VERDICT: PASS'), 'PASS');
+});
+
+test('parseVerdict reads the verdict in the first twelve non-empty lines only', () => {
+  const early = `intro\n\nmore context\nVERDICT: BLOCK\ndetails`;
+  assert.equal(parseVerdict(early), 'BLOCK');
+  const late = `${Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n')}\nVERDICT: PASS`;
+  assert.equal(parseVerdict(late), null);
 });
 
 test('buildAuditPrompt includes the brief, the diff and the test output', () => {
   const prompt = buildAuditPrompt({
     brief,
     diff: 'diff --git a/x b/x',
-    testOutput: 'Tests run: 3, Failures: 0',
+    testEvidence: 'Tests run: 3, Failures: 0',
+    runsSummary: 'no earlier runs',
   });
   assert.match(prompt, /page=2 returns 10 items/);
   assert.match(prompt, /diff --git a\/x b\/x/);
   assert.match(prompt, /Tests run: 3, Failures: 0/);
-  assert.match(prompt, /VERDICT: PASS\|BLOCK/);
+  assert.match(prompt, /VERDICT: PASS/);
   assert.match(prompt, /result\.md is the expected deliverable/);
 });
 
+test('buildAuditPrompt separates server evidence from the self-report', () => {
+  const prompt = buildAuditPrompt({
+    brief,
+    diff: 'diff',
+    testEvidence: 'FAIL: one test failed',
+    runsSummary: '2 earlier run(s): 2 failed',
+    resultMd: 'all tests pass',
+  });
+  assert.match(prompt, /Test evidence \(raw, produced by the server\)/);
+  assert.match(prompt, /Implementer's self-report/);
+  assert.match(prompt, /If they conflict, trust test\.log\./);
+  assert.match(prompt, /2 earlier run\(s\): 2 failed/);
+  assert.match(prompt, /all tests pass/);
+});
+
+test('buildAuditPrompt says so when result.md is absent', () => {
+  const prompt = buildAuditPrompt({ brief, diff: 'diff', testEvidence: 'ok', runsSummary: 'none' });
+  assert.match(prompt, /\(no result\.md was produced\)/);
+});
+
 test('buildAuditPrompt names the base branch so the auditor does not guess', () => {
-  const prompt = buildAuditPrompt({ brief, diff: 'diff', testOutput: 'ok' });
+  const prompt = buildAuditPrompt({ brief, diff: 'diff', testEvidence: 'ok', runsSummary: 'none' });
   assert.match(prompt, /base branch: dev-ai/);
 });
 

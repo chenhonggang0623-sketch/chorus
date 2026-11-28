@@ -5,6 +5,7 @@ import {
   buildResumeArgs,
   buildAuditArgs,
   buildAgentPrompt,
+  buildDevArgs,
 } from '../src/core/launcher.ts';
 import type { Brief } from '../src/core/brief.ts';
 
@@ -43,6 +44,37 @@ test('buildAgentArgs allows edits and commits but denies push and hard reset', (
   assert.match(allowed, /Bash\(git commit \*\)/);
   assert.match(denied, /Bash\(git push \*\)/);
   assert.match(denied, /Bash\(git reset --hard \*\)/);
+});
+
+const devBase = {
+  brief,
+  task: { id: 't1', branch: 'orch/t1' },
+  settingsPath: '/tmp/s.json',
+  testCommand: brief.testCommand,
+  permissionMode: 'acceptEdits' as const,
+};
+
+test('buildDevArgs starts a fresh session for a first pass', () => {
+  const args = buildDevArgs(devBase);
+  assert.equal(args[0], '-p');
+  assert.equal(args.includes('--resume'), false);
+});
+
+test('buildDevArgs resumes the stored session for repair and rework', () => {
+  const args = buildDevArgs({ ...devBase, fixFailure: 'boom', resumeSessionId: 'sess-9' });
+  assert.deepEqual(args.slice(0, 2), ['--resume', 'sess-9']);
+});
+
+test('a resumed repair prompt keeps the context short', () => {
+  const args = buildDevArgs({ ...devBase, fixFailure: 'boom', resumeSessionId: 'sess-9' });
+  const prompt = args[3];
+  assert.match(prompt, /Repair pass \(same session\)/);
+  assert.doesNotMatch(prompt, /## goal/);
+});
+
+test('buildAuditArgs never resumes', () => {
+  const args = buildAuditArgs({ prompt: 'audit', settingsPath: '/tmp/s.json' });
+  assert.equal(args.includes('--resume'), false);
 });
 
 test('buildResumeArgs resumes the stored session and puts the prompt first', () => {

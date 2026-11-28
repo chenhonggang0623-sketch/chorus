@@ -194,8 +194,14 @@ test('audit refuses a branch with no commits', () => {
   assert.match(r.stderr, /no commits/i);
 });
 
-/** The audit gate reads test_status; the CLI never writes it, the console does. */
+/** The audit gate reads test_status and the server-written test log; neither comes from the CLI. */
 function markTestsGreen(repo: string, id: string): void {
+  const wt = join(repo, '.chorus', 'worktrees', id);
+  const sha = sh(wt, 'rev-parse', 'HEAD');
+  writeFileSync(
+    join(repo, '.chorus', 'tasks', id, 'test.log'),
+    `===== RUN 2026-01-01T00:00:00.000Z head=${sha} true\n# EXIT 0\n`,
+  );
   const db = join(repo, '.chorus', 'state.db');
   const r = spawnSync(
     process.execPath,
