@@ -375,6 +375,24 @@ test('reopening a passed task leaves pass behind, and a merged task cannot start
   );
 });
 
+test('a repair session keeps its own session.pid', async () => {
+  const h = harness(
+    [`sleep 0.4`, `echo '{"type":"system","session_id":"sess-9"}'`, `echo '{"type":"result","result":"done"}'`].join(
+      '\n',
+    ),
+  );
+  const { done } = startDevSession(h.deps, { id: 't1', brief: { ...brief, testCommand: 'false' }, branch: 'orch/t1' });
+  await done;
+  const pidPath = join(h.taskDir, 't1', 'session.pid');
+  const live = h.deps.registry.list().find((session) => session.taskId === 't1');
+  assert.ok(live, 'the repair session is registered');
+  const written = JSON.parse(readFileSync(pidPath, 'utf8')) as { pid: number };
+  assert.equal(written.pid, live.pid);
+  for (let i = 0; i < 100 && h.deps.registry.isRunning('t1'); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+});
+
 test('a dev session that outlives the timeout is killed and needs a human', async () => {
   const h = harness('sleep 5');
   h.deps.sessionTimeoutMs = 150;

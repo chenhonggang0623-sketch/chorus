@@ -119,6 +119,8 @@ export function buildDevArgs(input: {
   task: { id: string; branch: string };
   fixFailure?: string;
   reworkFindings?: string;
+  /** Free-form follow-up from `chorus resume`; continues the stored session. */
+  manualPrompt?: string;
   resumeSessionId?: string | null;
   settingsPath: string;
   testCommand: string;
@@ -131,7 +133,9 @@ export function buildDevArgs(input: {
     ? buildReworkPrompt(input.brief, input.task, input.reworkFindings, resumed)
     : input.fixFailure
       ? buildFixPrompt(input.brief, input.task, input.fixFailure, resumed)
-      : buildAgentPrompt(input.brief, input.task);
+      : input.manualPrompt
+        ? buildFollowUpPrompt(input.brief, input.manualPrompt)
+        : buildAgentPrompt(input.brief, input.task);
 
   const common = {
     prompt,
@@ -195,6 +199,17 @@ export function buildAuditArgs(input: {
     '--allowedTools',
     AUDIT_TOOLS,
   ];
+}
+
+/** Prompt for a manual follow-up on an existing session (`chorus resume`). */
+export function buildFollowUpPrompt(brief: Brief, prompt: string): string {
+  return `## Follow-up (same session)
+${prompt}
+
+Stay inside the allowed paths (${brief.allowedPaths.join(', ')}), re-run \`${brief.testCommand}\`, and commit only source and config files.
+
+Finish by rewriting result.md with what changed and the fresh test evidence.
+`;
 }
 
 /** Prompt for the automatic rework after a BLOCK verdict. */
