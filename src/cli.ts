@@ -24,7 +24,7 @@ import {
   buildAuditArgs,
   buildResumeArgs,
 } from './core/launcher.ts';
-import { spawnDetached, waitForSessionId } from './core/runner.ts';
+import { lastRunSegment, runsSummary, spawnDetached, waitForSessionId } from './core/runner.ts';
 import { buildAuditPrompt, extractResult, parseVerdict } from './core/audit.ts';
 import { mergeTask, precheckMerge, type MergeResult } from './core/merge.ts';
 import { lastAudit, recordAudit } from './core/audits.ts';
@@ -168,6 +168,16 @@ function cmdAudit(id: string | undefined): void {
       `tests are ${task.testStatus ?? 'not run'} for ${id}; run the task in the console (or fix the failures) before auditing`,
     );
   }
+  const testLogPath = join(taskDir(paths, id), 'test.log');
+  const segment = lastRunSegment(testLogPath);
+  const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
+  if (!segment) die('tests have not been run by the server yet; run chorus serve and start the task');
+  if (segment.marker.head === 'none' || segment.marker.head !== head) {
+    die(
+      `the last test run was on ${segment.marker.head}, HEAD is ${head}; re-run the task so the server tests the current HEAD`,
+    );
+  }
+
   if (task.status === 'running' || task.status === 'pass' || task.status === 'needs-human') {
     transition(db, id, 'auditing');
   }
@@ -177,13 +187,17 @@ function cmdAudit(id: string | undefined): void {
   const diff = gitOrThrow(worktree, 'diff', `${task.base}...HEAD`);
   const resultCandidates = [join(worktree, 'result.md'), join(taskDir(paths, id), 'result.md')];
   const resultPath = resultCandidates.find((path) => existsSync(path));
-  const testOutput = resultPath
-    ? readFileSync(resultPath, 'utf8')
-    : '(no result.md was produced)';
+  const resultMd = resultPath ? readFileSync(resultPath, 'utf8') : undefined;
 
   const config = loadRepoConfig(paths);
   const run = spawnSync(BIN, buildAuditArgs({
-    prompt: buildAuditPrompt({ brief, diff, testOutput }),
+    prompt: buildAuditPrompt({
+      brief,
+      diff,
+      testEvidence: segment.body,
+      runsSummary: runsSummary(testLogPath),
+      resultMd,
+    }),
     settingsPath: paths.settings,
     model: config.model,
     auditEffort: config.auditEffort,
@@ -201,7 +215,7 @@ function cmdAudit(id: string | undefined): void {
   if (verdict === 'BLOCK' || verdict === null) process.exit(2);
 }
 
-function cmdMerge(id: string | undefined): void {
+async function cmdMerge(id: string | undefined): Promise<void> {
   if (!id) die('usage: chorus merge <task-id>');
   const { repo, paths } = setup();
   const db = openDb(paths.db);
@@ -214,13 +228,29 @@ function cmdMerge(id: string | undefined): void {
 
   let result: MergeResult;
   try {
-    result = mergeTask(repo, { worktreePath: worktree, branch: task.branch, base: task.base });
+    result = await mergeTask(repo, {
+      worktreePath: worktree,
+      branch: task.branch,
+      base: task.base,
+      testCommand: task.testCommand,
+      testLogPath: join(taskDir(paths, id), 'test.log'),
+      allowedPaths: task.allowedPaths,
+    });
   } catch (err) {
     die((err as Error).message);
   }
   if (result.conflicts) {
     transition(db, id, 'needs-human');
     die(`merge conflicts on ${id}: resolve manually, then re-run merge`);
+  }
+  if (result.testFailed || result.baseMoved) {
+    transition(db, id, 'needs-human');
+    if (result.testTail) console.error(result.testTail);
+    die(
+      result.baseMoved
+        ? `base moved while the tests ran on ${id}; the branch was restored, base untouched`
+        : `post-rebase tests failed on ${id}; the branch was restored, base untouched`,
+    );
   }
   transition(db, id, 'merged');
   console.log(`merged ${id} into ${task.base}`);
@@ -282,7 +312,7 @@ async function main(): Promise<void> {
       cmdAudit(rest[0]);
       break;
     case 'merge':
-      cmdMerge(rest[0]);
+      await cmdMerge(rest[0]);
       break;
     case 'resume':
       await cmdResume(rest[0], rest.slice(1).join(' '));

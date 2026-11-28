@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Brief } from './brief.ts';
@@ -7,8 +7,9 @@ import type { RepoConfig } from './config.ts';
 import { buildAuditPrompt, extractResult, parseVerdict } from './audit.ts';
 import { gitOrThrow } from './git.ts';
 import { budgetVerdict } from './budget.ts';
-import { buildAgentArgs, buildAgentPrompt, buildAuditArgs, buildFixPrompt, buildReworkPrompt } from './launcher.ts';
-import { parseStreamEvent, runTestCommand } from './runner.ts';
+import { buildAuditArgs, buildDevArgs } from './launcher.ts';
+import { lastRunSegment, parseStreamEvent, runTestCommand, runsSummary } from './runner.ts';
+import { outOfScopePaths } from './scope.ts';
 import {
   bumpReviewAttempts,
   bumpTestAttempts,
@@ -23,10 +24,17 @@ import {
 
 export type SessionKind = 'dev' | 'audit';
 
+/** 'testing' means the child exited but the test command is still running for this task. */
+export type SessionPhase = 'session' | 'testing';
+
 interface RunningSession {
-  child: ChildProcess;
+  pid: number;
+  /** Null for a session adopted from a previous server process: there is no handle to wait on. */
+  child: ChildProcess | null;
   kind: SessionKind;
+  phase: SessionPhase;
   startedAt: string;
+  timer?: NodeJS.Timeout;
 }
 
 /** In-memory table of child sessions the server is watching; nothing here survives a restart. */
@@ -37,30 +45,63 @@ export class SessionRegistry {
     return this.running.has(id);
   }
 
-  attach(id: string, child: ChildProcess, kind: SessionKind): void {
-    this.running.set(id, { child, kind, startedAt: new Date().toISOString() });
+  attach(id: string, child: ChildProcess, kind: SessionKind, timer?: NodeJS.Timeout): void {
+    this.running.set(id, {
+      pid: child.pid ?? 0,
+      child,
+      kind,
+      phase: 'session',
+      startedAt: new Date().toISOString(),
+      timer,
+    });
+  }
+
+  /** Register a session that a previous server process started and this one took over. */
+  adopt(id: string, pid: number, kind: SessionKind, startedAt: string): void {
+    this.running.set(id, { pid, child: null, kind, phase: 'session', startedAt });
+  }
+
+  setPhase(id: string, phase: SessionPhase): void {
+    const session = this.running.get(id);
+    if (session) session.phase = phase;
   }
 
   detach(id: string): void {
+    const session = this.running.get(id);
+    if (session?.timer) clearTimeout(session.timer);
     this.running.delete(id);
+  }
+
+  /** Detach only if the entry still belongs to this pid; a repair session may have replaced it. */
+  detachIf(id: string, pid: number): void {
+    if (this.running.get(id)?.pid === pid) this.detach(id);
   }
 
   stop(id: string): boolean {
     const session = this.running.get(id);
     if (!session) return false;
-    session.child.kill('SIGTERM');
+    if (session.timer) clearTimeout(session.timer);
+    if (session.child) session.child.kill('SIGTERM');
+    else if (session.pid > 0) {
+      try {
+        process.kill(session.pid, 'SIGTERM');
+      } catch {
+        // already gone
+      }
+    }
     return true;
   }
 
   stopAll(): void {
-    for (const session of this.running.values()) session.child.kill('SIGTERM');
+    for (const id of [...this.running.keys()]) this.stop(id);
   }
 
-  list(): Array<{ taskId: string; pid: number; kind: SessionKind; startedAt: string }> {
+  list(): Array<{ taskId: string; pid: number; kind: SessionKind; phase: SessionPhase; startedAt: string }> {
     return [...this.running.entries()].map(([taskId, session]) => ({
       taskId,
-      pid: session.child.pid ?? 0,
+      pid: session.pid,
       kind: session.kind,
+      phase: session.phase,
       startedAt: session.startedAt,
     }));
   }
@@ -76,6 +117,16 @@ export interface OrchestratorDeps {
   settingsPath: string;
   /** Cost of every task started by this process; the budget gate reads it. */
   runCostUsd?: number;
+  /** Overrides the configured timeout, in milliseconds; tests use this. 0 disables it. */
+  sessionTimeoutMs?: number;
+  auditTimeoutMs?: number;
+}
+
+export interface SessionExit {
+  code: number | null;
+  timedOut: boolean;
+  /** The timeout that was in force, in milliseconds. */
+  timeoutMs?: number;
 }
 
 export interface SessionOutcome {
@@ -83,6 +134,7 @@ export interface SessionOutcome {
   kind: SessionKind;
   exitCode: number | null;
   verdict?: 'PASS' | 'BLOCK' | null;
+  timedOut?: boolean;
 }
 
 function lastResultEvent(logPath: string): ReturnType<typeof parseStreamEvent> {
@@ -97,8 +149,10 @@ function lastResultEvent(logPath: string): ReturnType<typeof parseStreamEvent> {
 
 function lastSessionId(logPath: string): string | null {
   if (!existsSync(logPath)) return null;
-  for (const line of readFileSync(logPath, 'utf8').split('\n')) {
-    const event = parseStreamEvent(line);
+  const lines = readFileSync(logPath, 'utf8').split('\n');
+  // Backwards: a resume retry appends a new session after the old one; keep the newest.
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const event = parseStreamEvent(lines[i]);
     if (event?.sessionId) return event.sessionId;
   }
   return null;
@@ -106,22 +160,76 @@ function lastSessionId(logPath: string): string | null {
 
 function spawnSession(
   deps: OrchestratorDeps,
-  input: { taskId: string; kind: SessionKind; cwd: string; logPath: string; args: string[]; onExit: (exitCode: number | null) => void },
+  input: {
+    taskId: string;
+    kind: SessionKind;
+    cwd: string;
+    logPath: string;
+    args: string[];
+    onExit: (exit: SessionExit) => void | Promise<void>;
+  },
 ): number {
   const fd = openSync(input.logPath, 'a');
   const child = spawn(deps.bin, input.args, { cwd: input.cwd, stdio: ['ignore', fd, fd] });
   closeSync(fd);
-  deps.registry.attach(input.taskId, child, input.kind);
+  const pid = child.pid ?? 0;
+
+  const configuredMs =
+    input.kind === 'audit'
+      ? deps.auditTimeoutMs ?? deps.config.auditTimeoutMinutes * 60_000
+      : deps.sessionTimeoutMs ?? deps.config.sessionTimeoutMinutes * 60_000;
+  let timedOut = false;
+  const timer =
+    configuredMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGTERM');
+          const hard = setTimeout(() => child.kill('SIGKILL'), 10_000);
+          hard.unref();
+        }, configuredMs)
+      : undefined;
+
+  deps.registry.attach(input.taskId, child, input.kind, timer);
+  const pidFile = join(deps.taskDir, input.taskId, 'session.pid');
+  try {
+    writeFileSync(
+      pidFile,
+      `${JSON.stringify({ pid, kind: input.kind, bin: deps.bin, startedAt: new Date().toISOString() })}\n`,
+    );
+  } catch {
+    // a pid file only helps recovery; a failed write must not stop the session
+  }
+
   let settled = false;
   const finish = (code: number | null) => {
     if (settled) return;
     settled = true;
-    deps.registry.detach(input.taskId);
-    input.onExit(code);
+    if (timer) clearTimeout(timer);
+    // The registry entry is released only after the whole pipeline (tests included)
+    // finishes, so a second session cannot be started for this task in the meantime.
+    Promise.resolve(input.onExit({ code, timedOut, timeoutMs: configuredMs }))
+      .catch(async () => {
+        try {
+          const current = getTask(deps.db, input.taskId);
+          if (canTransition(current.status, 'needs-human')) transition(deps.db, input.taskId, 'needs-human');
+        } catch {
+          // task row may be gone (tests); nothing to record
+        }
+      })
+      .finally(() => {
+        // A repair or rework session started by the pipeline has already replaced
+        // this entry; only release the slot that is still ours.
+        deps.registry.detachIf(input.taskId, pid);
+        try {
+          unlinkSync(pidFile);
+        } catch {
+          // already gone
+        }
+      });
   };
   child.on('error', () => finish(null));
   child.on('close', (code) => finish(code));
-  return child.pid ?? 0;
+  return pid;
 }
 
 /** How many automatic repair sessions a failing test run may trigger. */
@@ -130,9 +238,19 @@ export const MAX_FIX_ATTEMPTS = 2;
 /** How many automatic rework sessions a BLOCK verdict may trigger. */
 export const MAX_REWORK_ATTEMPTS = 1;
 
+export interface DevSessionInput {
+  id: string;
+  brief: Brief;
+  branch: string;
+  fixFailure?: string;
+  reworkFindings?: string;
+  /** 'fresh' forces a new session; used to retry once after a missing --resume target. */
+  sessionMode?: 'auto' | 'fresh';
+}
+
 export function startDevSession(
   deps: OrchestratorDeps,
-  input: { id: string; brief: Brief; branch: string; fixFailure?: string; reworkFindings?: string },
+  input: DevSessionInput,
 ): { pid: number; done: Promise<SessionOutcome> } {
   const task = getTask(deps.db, input.id);
   const worktree = join(deps.worktrees, input.id);
@@ -141,6 +259,10 @@ export function startDevSession(
     transition(deps.db, input.id, 'running');
   }
   markStarted(deps.db, input.id);
+
+  const isRepair = Boolean(input.fixFailure || input.reworkFindings);
+  const resumeSessionId =
+    isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
 
   let resolveDone: (outcome: SessionOutcome) => void = () => undefined;
   const done = new Promise<SessionOutcome>((resolve) => {
@@ -152,69 +274,134 @@ export function startDevSession(
     kind: 'dev',
     cwd: worktree,
     logPath,
-    args: buildAgentArgs({
-      prompt: input.reworkFindings
-        ? buildReworkPrompt(input.brief, { id: input.id, branch: input.branch }, input.reworkFindings)
-        : input.fixFailure
-          ? buildFixPrompt(input.brief, { id: input.id, branch: input.branch }, input.fixFailure)
-          : buildAgentPrompt(input.brief, { id: input.id, branch: input.branch }),
+    args: buildDevArgs({
+      brief: input.brief,
+      task: { id: input.id, branch: input.branch },
+      fixFailure: input.fixFailure,
+      reworkFindings: input.reworkFindings,
+      resumeSessionId,
       settingsPath: deps.settingsPath,
-      outputFormat: 'stream-json',
       testCommand: input.brief.testCommand,
       permissionMode: deps.config.permissionMode,
       model: deps.config.model,
       effort: deps.config.effort,
     }),
-    onExit: (exitCode) => {
-      const result = lastResultEvent(logPath);
-      const sessionId = lastSessionId(logPath);
-      if (sessionId) setSessionId(deps.db, input.id, sessionId);
-      recordSessionResult(deps.db, input.id, {
-        costUsd: result?.costUsd ?? null,
-        durationMs: result?.durationMs ?? null,
-      });
-      if (result?.costUsd) deps.runCostUsd = (deps.runCostUsd ?? 0) + result.costUsd;
-      const current = getTask(deps.db, input.id);
-      const failed = exitCode !== 0 || result === null;
-      if (failed) {
-        if (canTransition(current.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
-        resolveDone({ taskId: input.id, kind: 'dev', exitCode });
-        return;
-      }
-
-      const test = runTestCommand({
-        cwd: worktree,
-        command: input.brief.testCommand,
-        logPath: join(deps.taskDir, input.id, 'test.log'),
-      });
-      const afterTest = recordTestRun(deps.db, input.id, test.ok ? 'pass' : 'fail');
-
-      if (!test.ok) {
-        const budget = budgetVerdict(deps.config.budget, {
-          taskCostUsd: afterTest.costUsd ?? 0,
-          runCostUsd: deps.runCostUsd ?? 0,
-        });
-        if (afterTest.testAttempts < MAX_FIX_ATTEMPTS && !budget.paused) {
-          bumpTestAttempts(deps.db, input.id);
-          const fix = startDevSession(deps, {
-            id: input.id,
-            brief: input.brief,
-            branch: input.branch,
-            fixFailure: test.tail,
-          });
-          fix.done.catch(() => undefined);
-        } else if (canTransition(afterTest.status, 'needs-human')) {
-          transition(deps.db, input.id, 'needs-human');
-        }
-      }
-
-      resolveDone({ taskId: input.id, kind: 'dev', exitCode });
-    },
+    onExit: (exit) => handleDevExit(deps, input, exit, resolveDone),
   });
 
   return { pid, done };
 }
 
+/**
+ * Everything that happens after a dev session leaves its child behind: record the
+ * result, then run the scope gate, the tests and the repair loop. Shared with
+ * sessions recovered after a server restart, which have no child handle.
+ */
+export async function handleDevExit(
+  deps: OrchestratorDeps,
+  input: DevSessionInput,
+  exit: SessionExit,
+  resolveDone: (outcome: SessionOutcome) => void = () => undefined,
+): Promise<void> {
+  const task = getTask(deps.db, input.id);
+  const worktree = join(deps.worktrees, input.id);
+  const logPath = join(deps.taskDir, input.id, 'session.log');
+  const { code: exitCode, timedOut } = exit;
+  const isRepair = Boolean(input.fixFailure || input.reworkFindings);
+  const resumeSessionId = isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
+
+  const logText = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
+  const result = lastResultEvent(logPath);
+  const sessionId = lastSessionId(logPath);
+  if (sessionId) setSessionId(deps.db, input.id, sessionId);
+  recordSessionResult(deps.db, input.id, {
+    costUsd: result?.costUsd ?? null,
+    durationMs: result?.durationMs ?? null,
+  });
+  if (result?.costUsd) deps.runCostUsd = (deps.runCostUsd ?? 0) + result.costUsd;
+
+  if (timedOut) {
+    const running = getTask(deps.db, input.id);
+    if (canTransition(running.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+    resolveDone({ taskId: input.id, kind: 'dev', exitCode, timedOut: true });
+    return;
+  }
+
+  // The stored session may be gone (cleaned up, another machine). Retry once as a
+  // fresh session; sessionMode 'fresh' on the retry rules out a loop.
+  const missingSession =
+    resumeSessionId !== null &&
+    input.sessionMode !== 'fresh' &&
+    /No conversation found|Session .* not found/i.test(logText);
+  if (missingSession) {
+    startDevSession(deps, { ...input, sessionMode: 'fresh' }).done.catch(() => undefined);
+    resolveDone({ taskId: input.id, kind: 'dev', exitCode });
+    return;
+  }
+
+  const current = getTask(deps.db, input.id);
+  const failed = exitCode !== 0 || result === null;
+  if (failed) {
+    if (canTransition(current.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+    resolveDone({ taskId: input.id, kind: 'dev', exitCode });
+    return;
+  }
+
+  // Hard gate before the expensive part: the dev session has no restore tool in
+  // its whitelist, so an out-of-scope change can only be resolved by a human.
+  const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const outside = outOfScopePaths(changed, task.allowedPaths);
+  if (outside.length > 0) {
+    writeFileSync(
+      join(deps.taskDir, input.id, 'audit.md'),
+      `# Scope gate failed (before tests)\n\nFiles outside this task's allowed paths:\n\n${outside.map((path) => `- ${path}`).join('\n')}\n`,
+    );
+    const blocked = getTask(deps.db, input.id);
+    if (canTransition(blocked.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+    resolveDone({ taskId: input.id, kind: 'dev', exitCode });
+    return;
+  }
+
+  deps.registry.setPhase(input.id, 'testing');
+  const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
+  const test = await runTestCommand({
+    cwd: worktree,
+    command: input.brief.testCommand,
+    logPath: join(deps.taskDir, input.id, 'test.log'),
+    head,
+  });
+  const afterTest = recordTestRun(deps.db, input.id, test.ok ? 'pass' : 'fail');
+
+  if (!test.ok) {
+    const budget = budgetVerdict(deps.config.budget, {
+      taskCostUsd: afterTest.costUsd ?? 0,
+      runCostUsd: deps.runCostUsd ?? 0,
+    });
+    // A human may have stopped the task while the tests ran; never resurrect it.
+    if (afterTest.status === 'running' && afterTest.testAttempts < MAX_FIX_ATTEMPTS && !budget.paused) {
+      bumpTestAttempts(deps.db, input.id);
+      const fix = startDevSession(deps, {
+        id: input.id,
+        brief: input.brief,
+        branch: input.branch,
+        fixFailure: test.tail,
+      });
+      fix.done.catch(() => undefined);
+    } else if (afterTest.status === 'running' && canTransition(afterTest.status, 'needs-human')) {
+      transition(deps.db, input.id, 'needs-human');
+    }
+  }
+
+  resolveDone({ taskId: input.id, kind: 'dev', exitCode });
+}
+
+/**
+ * The auditor always starts a new session: it must not inherit the implementer's
+ * context, so buildAuditArgs never gets --resume. Do not "fix" this asymmetry.
+ */
 export function startAuditSession(
   deps: OrchestratorDeps,
   input: { id: string; brief: Brief },
@@ -229,6 +416,41 @@ export function startAuditSession(
       `tests are ${task.testStatus ?? 'not run'} for ${input.id}; a green test run is required before auditing`,
     );
   }
+  // Defence in depth: the branch may have been touched between the pre-test gate
+  // and this point. Gate again before any state change and before spending a session.
+  const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const outside = outOfScopePaths(changed, task.allowedPaths);
+  if (outside.length > 0) {
+    writeFileSync(
+      join(taskDir, 'audit.md'),
+      `# Scope gate failed (before audit)\n\nFiles outside this task's allowed paths:\n\n${outside.map((path) => `- ${path}`).join('\n')}\n`,
+    );
+    if (canTransition(task.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+    const done = Promise.resolve<SessionOutcome>({ taskId: input.id, kind: 'audit', exitCode: null, verdict: null });
+    return { done };
+  }
+
+  // The freshness gate: a green test status means nothing if the last run happened
+  // before the newest commit. Compare the marker's HEAD sha with the current one.
+  const testLogPath = join(taskDir, 'test.log');
+  const segment = lastRunSegment(testLogPath);
+  const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
+  if (!segment || segment.marker.head === 'none' || segment.marker.head !== head) {
+    const detail = segment
+      ? `The last test run was on ${segment.marker.head}; HEAD is ${head}.`
+      : 'No test run was recorded for this task.';
+    writeFileSync(
+      join(taskDir, 'audit.md'),
+      `# Test freshness gate failed\n\n${detail}\n\nRe-run the task so the server tests the current HEAD.\n`,
+    );
+    if (canTransition(task.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+    const done = Promise.resolve<SessionOutcome>({ taskId: input.id, kind: 'audit', exitCode: null, verdict: null });
+    return { done };
+  }
+
   if (['running', 'pass', 'needs-human', 'auditing'].includes(task.status)) {
     if (task.status !== 'auditing') transition(deps.db, input.id, 'auditing');
   } else {
@@ -238,7 +460,7 @@ export function startAuditSession(
   const diff = gitOrThrow(worktree, 'diff', `${task.base}...HEAD`);
   const resultCandidates = [join(worktree, 'result.md'), join(taskDir, 'result.md')];
   const resultPath = resultCandidates.find((path) => existsSync(path));
-  const testOutput = resultPath ? readFileSync(resultPath, 'utf8') : '(no result.md was produced)';
+  const resultMd = resultPath ? readFileSync(resultPath, 'utf8') : undefined;
 
   let resolveDone: (outcome: SessionOutcome) => void = () => undefined;
   const done = new Promise<SessionOutcome>((resolve) => {
@@ -251,52 +473,84 @@ export function startAuditSession(
     cwd: worktree,
     logPath,
     args: buildAuditArgs({
-      prompt: buildAuditPrompt({ brief: input.brief, diff, testOutput }),
+      prompt: buildAuditPrompt({
+        brief: input.brief,
+        diff,
+        testEvidence: segment.body,
+        runsSummary: runsSummary(testLogPath),
+        resultMd,
+      }),
       settingsPath: deps.settingsPath,
       model: deps.config.model,
       auditEffort: deps.config.auditEffort,
       outputFormat: 'stream-json',
     }),
-    onExit: () => {
-      const raw = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
-      const auditResult = lastResultEvent(logPath);
-      if (auditResult?.costUsd) deps.runCostUsd = (deps.runCostUsd ?? 0) + auditResult.costUsd;
-      const text = extractResult(raw);
-      const reportPath = join(taskDir, 'audit.md');
-      writeFileSync(reportPath, `${text}\n`);
-      const verdict = parseVerdict(raw);
-      if (verdict) {
-        deps.db
-          .prepare('INSERT INTO audits (task_id, ts, verdict, report_path) VALUES (?, ?, ?, ?)')
-          .run(input.id, new Date().toISOString(), verdict, reportPath);
-      }
-      const current = getTask(deps.db, input.id);
-      const next = verdict === 'PASS' ? 'pass' : verdict === 'BLOCK' ? 'blocked' : 'needs-human';
-      if (canTransition(current.status, next)) transition(deps.db, input.id, next);
-
-      if (verdict === 'BLOCK' && current.reviewAttempts < MAX_REWORK_ATTEMPTS) {
-        const budget = budgetVerdict(deps.config.budget, {
-          taskCostUsd: current.costUsd ?? 0,
-          runCostUsd: deps.runCostUsd ?? 0,
-        });
-        if (!budget.paused) {
-          bumpReviewAttempts(deps.db, input.id);
-          transition(deps.db, input.id, 'running');
-          const rework = startDevSession(deps, {
-            id: input.id,
-            brief: input.brief,
-            branch: current.branch,
-            reworkFindings: text,
-          });
-          rework.done.catch(() => undefined);
-        }
-      }
-
-      resolveDone({ taskId: input.id, kind: 'audit', exitCode: 0, verdict });
-    },
+    onExit: (exit) => handleAuditExit(deps, input, exit, resolveDone),
   });
 
   return { done };
+}
+
+/**
+ * Everything that happens after an audit session exits; shared with sessions
+ * recovered after a server restart, which have no child handle.
+ */
+export function handleAuditExit(
+  deps: OrchestratorDeps,
+  input: { id: string; brief: Brief },
+  exit: SessionExit,
+  resolveDone: (outcome: SessionOutcome) => void = () => undefined,
+): void {
+  const taskDir = join(deps.taskDir, input.id);
+  const logPath = join(taskDir, 'audit.log');
+  const { code: exitCode, timedOut, timeoutMs } = exit;
+
+  if (timedOut) {
+    writeFileSync(
+      join(taskDir, 'audit.md'),
+      `Audit timed out after ${Math.round((timeoutMs ?? 0) / 60_000)} minutes; no verdict was produced.\n`,
+    );
+    const running = getTask(deps.db, input.id);
+    if (canTransition(running.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+    resolveDone({ taskId: input.id, kind: 'audit', exitCode, verdict: null, timedOut: true });
+    return;
+  }
+
+  const raw = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
+  const auditResult = lastResultEvent(logPath);
+  if (auditResult?.costUsd) deps.runCostUsd = (deps.runCostUsd ?? 0) + auditResult.costUsd;
+  const text = extractResult(raw);
+  const reportPath = join(taskDir, 'audit.md');
+  writeFileSync(reportPath, `${text}\n`);
+  const verdict = parseVerdict(raw);
+  if (verdict) {
+    deps.db
+      .prepare('INSERT INTO audits (task_id, ts, verdict, report_path) VALUES (?, ?, ?, ?)')
+      .run(input.id, new Date().toISOString(), verdict, reportPath);
+  }
+  const current = getTask(deps.db, input.id);
+  const next = verdict === 'PASS' ? 'pass' : verdict === 'BLOCK' ? 'blocked' : 'needs-human';
+  if (canTransition(current.status, next)) transition(deps.db, input.id, next);
+
+  if (verdict === 'BLOCK' && current.reviewAttempts < MAX_REWORK_ATTEMPTS) {
+    const budget = budgetVerdict(deps.config.budget, {
+      taskCostUsd: current.costUsd ?? 0,
+      runCostUsd: deps.runCostUsd ?? 0,
+    });
+    if (!budget.paused) {
+      bumpReviewAttempts(deps.db, input.id);
+      transition(deps.db, input.id, 'running');
+      const rework = startDevSession(deps, {
+        id: input.id,
+        brief: input.brief,
+        branch: current.branch,
+        reworkFindings: text,
+      });
+      rework.done.catch(() => undefined);
+    }
+  }
+
+  resolveDone({ taskId: input.id, kind: 'audit', exitCode, verdict });
 }
 
 export function stopSession(deps: OrchestratorDeps, id: string): boolean {

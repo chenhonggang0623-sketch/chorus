@@ -58,6 +58,27 @@ test('loadRepoConfig reads the model and the two effort levels', () => {
   assert.equal(config.auditEffort, 'xhigh');
 });
 
+test('loadRepoConfig defaults the timeouts and accepts zero as "no timeout"', () => {
+  const repo = tmpRepo();
+  const paths = chorusPaths(repo);
+  const configPath = join(repo, '.chorus', 'config.json');
+
+  writeFileSync(configPath, JSON.stringify({ copyToWorktree: [] }));
+  const defaults = loadRepoConfig(paths);
+  assert.equal(defaults.sessionTimeoutMinutes, 90);
+  assert.equal(defaults.auditTimeoutMinutes, 30);
+
+  writeFileSync(configPath, JSON.stringify({ sessionTimeoutMinutes: 0, auditTimeoutMinutes: 15 }));
+  const custom = loadRepoConfig(paths);
+  assert.equal(custom.sessionTimeoutMinutes, 0);
+  assert.equal(custom.auditTimeoutMinutes, 15);
+
+  writeFileSync(configPath, JSON.stringify({ sessionTimeoutMinutes: -1, auditTimeoutMinutes: 'x' }));
+  const invalid = loadRepoConfig(paths);
+  assert.equal(invalid.sessionTimeoutMinutes, 90);
+  assert.equal(invalid.auditTimeoutMinutes, 30);
+});
+
 test('loadRepoConfig drops an unknown effort and a blank model', () => {
   const repo = tmpRepo();
   const paths = chorusPaths(repo);

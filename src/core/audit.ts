@@ -1,7 +1,16 @@
 import type { Brief } from './brief.ts';
 
-export function buildAuditPrompt(input: { brief: Brief; diff: string; testOutput: string }): string {
-  const { brief, diff, testOutput } = input;
+export function buildAuditPrompt(input: {
+  brief: Brief;
+  diff: string;
+  /** Raw output of the last test run, written by the server; authoritative. */
+  testEvidence: string;
+  /** One-line summary of the runs before the last one. */
+  runsSummary: string;
+  /** The implementer's own notes; a claim, not evidence. */
+  resultMd?: string;
+}): string {
+  const { brief, diff, testEvidence, runsSummary, resultMd } = input;
   return `You are a read-only auditor. Judge whether the change below satisfies the task brief.
 
 ## Task brief
@@ -18,17 +27,34 @@ export function buildAuditPrompt(input: { brief: Brief; diff: string; testOutput
 ${diff}
 \`\`\`
 
-## Test output provided by the implementer
+## Test evidence (raw, produced by the server)
+This is the output of the last test run the server executed. It is authoritative.
+
+\`\`\`text
+${testEvidence}
 \`\`\`
-${testOutput}
+
+Earlier runs for this task: ${runsSummary}
+
+## Implementer's self-report (result.md)
+Treat this as a claim, not as evidence. It may be incomplete or wrong.
+
+\`\`\`text
+${resultMd ?? '(no result.md was produced)'}
 \`\`\`
+
+## Evidence rules
+- test.log is machine evidence; result.md is the implementer's claim.
+- If they conflict, trust test.log.
+- If the last run exited non-zero or ended with a TIMEOUT marker, that is a blocker regardless of result.md.
+- If result.md describes changes that are absent from the diff, that is a blocker.
 
 ## Rules
 - Read-only: do not modify files, do not run tests.
 - result.md is the expected deliverable and is written at the worktree root; it does not count as an out-of-whitelist change.
 - The base branch is the one named in the brief. It may not be "master" or "main"; do not guess.
 - Check: acceptance met, no files touched outside the allowed paths (result.md excepted), tests actually cover the change, no obvious defect.
-- First line of your answer must be exactly one of: VERDICT: PASS|BLOCK
+- First line of your answer must be exactly \`VERDICT: PASS\` or \`VERDICT: BLOCK\`, with nothing else on that line.
 - After the verdict line, list findings by severity (blocker, major, minor), each with file and line.
 `;
 }
@@ -49,9 +75,18 @@ export function extractResult(stdout: string): string {
   return stdout;
 }
 
+const VERDICT_RE = /VERDICT\s*[:：]\s*[`*_\s]*(PASS|BLOCK)\b/i;
+
 export function parseVerdict(stdout: string): 'PASS' | 'BLOCK' | null {
   const text = extractResult(stdout);
-  const matches = [...text.matchAll(/^VERDICT:\s*(PASS|BLOCK)\s*$/gm)];
-  if (matches.length === 0) return null;
-  return matches[matches.length - 1][1] as 'PASS' | 'BLOCK';
+  const lines = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 12);
+  for (const line of lines) {
+    const match = line.match(VERDICT_RE);
+    if (match) return match[1].toUpperCase() as 'PASS' | 'BLOCK';
+  }
+  return null;
 }
