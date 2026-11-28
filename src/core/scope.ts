@@ -51,15 +51,3 @@ export function outOfScopePaths(changed: string[], allowedPaths: string[]): stri
   return changed.filter((path) => !isAllowedPath(path, allowedPaths));
 }
 
-/** Files the pipeline itself leaves in a worktree; they never count as out of scope. */
-const WORKTREE_ARTIFACTS = ['result.md', '.result.md.chorus-bak'];
-
-/** Untracked paths reported by `git status --porcelain` that fall outside the whitelist. */
-export function untrackedOutside(porcelain: string, allowedPaths: string[]): string[] {
-  return porcelain
-    .split('\n')
-    .filter((line) => line.startsWith('?? '))
-    .map((line) => line.slice(3).trim().replace(/^"|"$/g, ''))
-    .filter((path) => path.length > 0 && !WORKTREE_ARTIFACTS.includes(path))
-    .filter((path) => !isAllowedPath(path, allowedPaths));
-}

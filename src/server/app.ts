@@ -11,7 +11,7 @@ import { hasConfirmMarker, setConfirmMarker } from '../core/confirm.ts';
 import { describeConflicts, findConflicts } from '../core/conflicts.ts';
 import { listDrafts, insertDrafts, removeDraft, removeDrafts, updateDraft } from '../core/drafts.ts';
 import { git } from '../core/git.ts';
-import { BadInput, assertTaskId, repoFileIn, taskDirIn } from '../core/ids.ts';
+import { BadInput, TASK_ID_RE, assertTaskId, repoFileIn, taskDirIn } from '../core/ids.ts';
 import { buildSplitArgs } from '../core/launcher.ts';
 import { initialOffset, readChunk } from '../core/logstream.ts';
 import { mergeTask, precheckMerge } from '../core/merge.ts';
@@ -92,7 +92,9 @@ export function boardColumn(
   if (status === 'blocked' || status === 'needs-human') return 'needsHuman';
   // A session that is still writing code (or repairing) is running, even if the
   // previous test run left test_status at pass.
-  if (status === 'running' && testStatus === 'pass' && phase !== 'session') return 'needAudit';
+  // Only a finished pipeline is waiting for an audit; a session (or the tests it
+  // left behind) is still running.
+  if (status === 'running' && testStatus === 'pass' && phase === null) return 'needAudit';
   return 'running';
 }
 
@@ -103,7 +105,16 @@ function activeScopes(deps: ServerDeps, exclude: string[]): Array<{ id: string; 
     .all() as Array<{ id: string; allowed_paths: string }>;
   return rows
     .filter((row) => !exclude.includes(row.id))
-    .map((row) => ({ id: row.id, allowedPaths: JSON.parse(row.allowed_paths) as string[] }));
+    .flatMap((row) => {
+      try {
+        const allowedPaths = JSON.parse(row.allowed_paths) as unknown;
+        if (!Array.isArray(allowedPaths)) return [];
+        return [{ id: row.id, allowedPaths: allowedPaths.filter((p): p is string => typeof p === 'string') }];
+      } catch {
+        // hand-edited or corrupt row: it cannot conflict with anything we can read
+        return [];
+      }
+    });
 }
 
 export interface TaskView {
@@ -128,8 +139,9 @@ export interface TaskView {
 
 function draftIds(deps: ServerDeps): string[] {
   if (!existsSync(deps.paths.tasks)) return [];
-  return readdirSync(deps.paths.tasks).filter((id) =>
-    existsSync(join(deps.paths.tasks, id, 'brief.md')),
+  // A stray directory with a non-slug name must not take the whole board down.
+  return readdirSync(deps.paths.tasks).filter(
+    (id) => TASK_ID_RE.test(id) && existsSync(join(deps.paths.tasks, id, 'brief.md')),
   );
 }
 
@@ -547,11 +559,16 @@ export function createApp(deps: ServerDeps): Hono {
         errors.push(`missing worktree for ${id}`);
         continue;
       }
-      const session = startDevSession(deps, { id, brief, branch: task.branch });
-      session.done.catch(() => undefined);
-      started.push(id);
+      try {
+        const session = startDevSession(deps, { id, brief, branch: task.branch });
+        session.done.catch(() => undefined);
+        started.push(id);
+      } catch (err) {
+        // e.g. a merged or auditing task: report it instead of a 500 for the batch
+        errors.push(`${id}: ${(err as Error).message}`);
+      }
     }
-    return c.json({ ok: true, started, errors });
+    return c.json({ ok: started.length > 0, started, errors }, started.length === 0 && errors.length > 0 ? 409 : 200);
   });
 
   app.post('/api/resume', async (c) => {

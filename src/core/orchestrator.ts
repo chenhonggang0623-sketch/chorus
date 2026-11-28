@@ -10,7 +10,7 @@ import { budgetVerdict } from './budget.ts';
 import { recordAudit } from './audits.ts';
 import { buildAuditArgs, buildDevArgs } from './launcher.ts';
 import { lastRunSegment, parseStreamEvent, runTestCommand, runsSummary } from './runner.ts';
-import { outOfScopePaths, untrackedOutside } from './scope.ts';
+import { outOfScopePaths } from './scope.ts';
 import {
   bumpReviewAttempts,
   bumpTestAttempts,
@@ -18,6 +18,7 @@ import {
   getTask,
   markStarted,
   recordSessionResult,
+  reopenTask,
   recordTestRun,
   setSessionId,
   transition,
@@ -267,8 +268,7 @@ export function startDevSession(
   if (task.status === 'pass') {
     // Reopening a passed task invalidates its audit. The merge gate also binds an
     // audit to a commit, so this is bookkeeping, not the protection itself.
-    transition(deps.db, input.id, 'needs-human');
-    transition(deps.db, input.id, 'running');
+    reopenTask(deps.db, input.id);
   } else if (task.status === 'queued' || task.status === 'needs-human' || task.status === 'blocked') {
     transition(deps.db, input.id, 'running');
   }
@@ -384,12 +384,7 @@ export async function handleDevExit(
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  const outside = [
-    ...outOfScopePaths(changed, allowed),
-    ...untrackedOutside(gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'), allowed).map(
-      (path) => `${path} (untracked)`,
-    ),
-  ];
+  const outside = outOfScopePaths(changed, allowed);
   if (outside.length > 0) {
     writeFileSync(
       join(deps.taskDir, input.id, 'audit.md'),
@@ -426,7 +421,9 @@ export async function handleDevExit(
         branch: input.branch,
         fixFailure: test.tail,
       });
-      fix.done.catch(() => undefined);
+      // The caller's done must cover the repair chain too, otherwise `chorus new`
+      // returns while another session is still writing to the worktree.
+      await fix.done.catch(() => undefined);
     } else if (afterTest.status === 'running' && canTransition(afterTest.status, 'needs-human')) {
       transition(deps.db, input.id, 'needs-human');
     }
@@ -460,12 +457,7 @@ export function startAuditSession(
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  const outside = [
-    ...outOfScopePaths(changed, allowed),
-    ...untrackedOutside(gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'), allowed).map(
-      (path) => `${path} (untracked)`,
-    ),
-  ];
+  const outside = outOfScopePaths(changed, allowed);
   if (outside.length > 0) {
     writeFileSync(
       join(taskDir, 'audit.md'),
@@ -481,6 +473,9 @@ export function startAuditSession(
   const testLogPath = join(taskDir, 'test.log');
   const segment = lastRunSegment(testLogPath);
   const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
+  // Remember which commit the audit prompt's diff describes; the exit handler
+  // records this one, not whatever HEAD happens to be when the session ends.
+  writeFileSync(join(taskDir, 'audit.head'), `${head}\n`);
   if (!segment || segment.marker.head === 'none' || segment.marker.head !== head) {
     const detail = segment
       ? `The last test run was on ${segment.marker.head}; HEAD is ${head}.`
@@ -533,7 +528,7 @@ export function startAuditSession(
       auditEffort: deps.config.auditEffort,
       outputFormat: 'stream-json',
     }),
-    onExit: (exit) => handleAuditExit(deps, input, exit, resolveDone),
+    onExit: (exit) => handleAuditExit(deps, input, exit, resolveDone, head),
   });
 
   return { done };
@@ -548,6 +543,7 @@ export function handleAuditExit(
   input: { id: string; brief: Brief },
   exit: SessionExit,
   resolveDone: (outcome: SessionOutcome) => void = () => undefined,
+  judgedHead?: string,
 ): void {
   const taskDir = join(deps.taskDir, input.id);
   const logPath = join(taskDir, 'audit.log');
@@ -564,6 +560,24 @@ export function handleAuditExit(
     return;
   }
 
+  // The verdict is about the diff that was rendered at start. If the branch moved
+  // in the meantime, the verdict no longer describes HEAD: record nothing.
+  const headPath = join(taskDir, 'audit.head');
+  const judged =
+    judgedHead ?? (existsSync(headPath) ? readFileSync(headPath, 'utf8').trim() : '');
+  const worktree = join(deps.worktrees, input.id);
+  const currentHead = git(worktree, 'rev-parse', 'HEAD');
+  if (judged === '' || !currentHead.ok || currentHead.stdout !== judged) {
+    writeFileSync(
+      join(taskDir, 'audit.md'),
+      `# Audit invalidated\n\nThe branch moved while the audit ran (judged ${judged || 'unknown'}, HEAD ${currentHead.ok ? currentHead.stdout : 'unknown'}); no verdict was recorded. Re-run the audit.\n`,
+    );
+    const running = getTask(deps.db, input.id);
+    if (canTransition(running.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+    resolveDone({ taskId: input.id, kind: 'audit', exitCode, verdict: null });
+    return;
+  }
+
   const raw = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
   const auditResult = lastResultEvent(logPath);
   if (auditResult?.costUsd) deps.runCostUsd = (deps.runCostUsd ?? 0) + auditResult.costUsd;
@@ -572,11 +586,7 @@ export function handleAuditExit(
   writeFileSync(reportPath, `${text}\n`);
   const verdict = parseVerdict(raw);
   if (verdict) {
-    // The audit is a statement about one tree; record which commit it judged so the
-    // merge gate can refuse commits that were never audited.
-    const worktree = join(deps.worktrees, input.id);
-    const head = git(worktree, 'rev-parse', 'HEAD');
-    recordAudit(deps.db, input.id, verdict, reportPath, head.ok ? head.stdout : null);
+    recordAudit(deps.db, input.id, verdict, reportPath, judged);
   }
   const current = getTask(deps.db, input.id);
   const next = verdict === 'PASS' ? 'pass' : verdict === 'BLOCK' ? 'blocked' : 'needs-human';

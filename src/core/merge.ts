@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { git, gitOrThrow } from './git.ts';
 import { acquireLock } from './lock.ts';
 import { runTestCommand } from './runner.ts';
-import { outOfScopePaths, untrackedOutside } from './scope.ts';
+import { outOfScopePaths } from './scope.ts';
 import type { TaskStatus } from './tasks.ts';
 
 export interface PrecheckInput {
@@ -107,13 +107,8 @@ async function mergeUnlocked(repo: string, input: MergeInput): Promise<MergeResu
     if (outside.length > 0) {
       throw new Error(`changes outside allowed paths: ${outside.join(', ')}`);
     }
-    const untracked = untrackedOutside(
-      gitOrThrow(input.worktreePath, 'status', '--porcelain', '--untracked-files=all'),
-      input.allowedPaths,
-    );
-    if (untracked.length > 0) {
-      throw new Error(`untracked files outside allowed paths: ${untracked.join(', ')}`);
-    }
+    // Untracked files never enter the merge, and the test command legitimately
+    // leaves build artifacts in the worktree, so they are not a blocker here.
   }
 
   const backups: Array<{ from: string; to: string }> = [];
