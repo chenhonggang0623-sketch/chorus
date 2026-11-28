@@ -8,7 +8,7 @@ import { buildAuditPrompt, extractResult, parseVerdict } from './audit.ts';
 import { gitOrThrow } from './git.ts';
 import { budgetVerdict } from './budget.ts';
 import { buildAuditArgs, buildDevArgs } from './launcher.ts';
-import { parseStreamEvent, runTestCommand } from './runner.ts';
+import { lastRunSegment, parseStreamEvent, runTestCommand, runsSummary } from './runner.ts';
 import { outOfScopePaths } from './scope.ts';
 import {
   bumpReviewAttempts,
@@ -359,6 +359,24 @@ export function startAuditSession(
     return { done };
   }
 
+  // The freshness gate: a green test status means nothing if the last run happened
+  // before the newest commit. Compare the marker's HEAD sha with the current one.
+  const testLogPath = join(taskDir, 'test.log');
+  const segment = lastRunSegment(testLogPath);
+  const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
+  if (!segment || segment.marker.head === 'none' || segment.marker.head !== head) {
+    const detail = segment
+      ? `The last test run was on ${segment.marker.head}; HEAD is ${head}.`
+      : 'No test run was recorded for this task.';
+    writeFileSync(
+      join(taskDir, 'audit.md'),
+      `# Test freshness gate failed\n\n${detail}\n\nRe-run the task so the server tests the current HEAD.\n`,
+    );
+    if (canTransition(task.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+    const done = Promise.resolve<SessionOutcome>({ taskId: input.id, kind: 'audit', exitCode: null, verdict: null });
+    return { done };
+  }
+
   if (['running', 'pass', 'needs-human', 'auditing'].includes(task.status)) {
     if (task.status !== 'auditing') transition(deps.db, input.id, 'auditing');
   } else {
@@ -368,7 +386,7 @@ export function startAuditSession(
   const diff = gitOrThrow(worktree, 'diff', `${task.base}...HEAD`);
   const resultCandidates = [join(worktree, 'result.md'), join(taskDir, 'result.md')];
   const resultPath = resultCandidates.find((path) => existsSync(path));
-  const testOutput = resultPath ? readFileSync(resultPath, 'utf8') : '(no result.md was produced)';
+  const resultMd = resultPath ? readFileSync(resultPath, 'utf8') : undefined;
 
   let resolveDone: (outcome: SessionOutcome) => void = () => undefined;
   const done = new Promise<SessionOutcome>((resolve) => {
@@ -381,7 +399,13 @@ export function startAuditSession(
     cwd: worktree,
     logPath,
     args: buildAuditArgs({
-      prompt: buildAuditPrompt({ brief: input.brief, diff, testOutput }),
+      prompt: buildAuditPrompt({
+        brief: input.brief,
+        diff,
+        testEvidence: segment.body,
+        runsSummary: runsSummary(testLogPath),
+        resultMd,
+      }),
       settingsPath: deps.settingsPath,
       model: deps.config.model,
       auditEffort: deps.config.auditEffort,
