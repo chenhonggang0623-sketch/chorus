@@ -7,7 +7,7 @@ import type { RepoConfig } from './config.ts';
 import { buildAuditPrompt, extractResult, parseVerdict } from './audit.ts';
 import { gitOrThrow } from './git.ts';
 import { budgetVerdict } from './budget.ts';
-import { buildAgentArgs, buildAgentPrompt, buildAuditArgs, buildFixPrompt, buildReworkPrompt } from './launcher.ts';
+import { buildAuditArgs, buildDevArgs } from './launcher.ts';
 import { parseStreamEvent, runTestCommand } from './runner.ts';
 import {
   bumpReviewAttempts,
@@ -137,8 +137,10 @@ function lastResultEvent(logPath: string): ReturnType<typeof parseStreamEvent> {
 
 function lastSessionId(logPath: string): string | null {
   if (!existsSync(logPath)) return null;
-  for (const line of readFileSync(logPath, 'utf8').split('\n')) {
-    const event = parseStreamEvent(line);
+  const lines = readFileSync(logPath, 'utf8').split('\n');
+  // Backwards: a resume retry appends a new session after the old one; keep the newest.
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const event = parseStreamEvent(lines[i]);
     if (event?.sessionId) return event.sessionId;
   }
   return null;
@@ -187,9 +189,19 @@ export const MAX_FIX_ATTEMPTS = 2;
 /** How many automatic rework sessions a BLOCK verdict may trigger. */
 export const MAX_REWORK_ATTEMPTS = 1;
 
+export interface DevSessionInput {
+  id: string;
+  brief: Brief;
+  branch: string;
+  fixFailure?: string;
+  reworkFindings?: string;
+  /** 'fresh' forces a new session; used to retry once after a missing --resume target. */
+  sessionMode?: 'auto' | 'fresh';
+}
+
 export function startDevSession(
   deps: OrchestratorDeps,
-  input: { id: string; brief: Brief; branch: string; fixFailure?: string; reworkFindings?: string },
+  input: DevSessionInput,
 ): { pid: number; done: Promise<SessionOutcome> } {
   const task = getTask(deps.db, input.id);
   const worktree = join(deps.worktrees, input.id);
@@ -198,6 +210,10 @@ export function startDevSession(
     transition(deps.db, input.id, 'running');
   }
   markStarted(deps.db, input.id);
+
+  const isRepair = Boolean(input.fixFailure || input.reworkFindings);
+  const resumeSessionId =
+    isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
 
   let resolveDone: (outcome: SessionOutcome) => void = () => undefined;
   const done = new Promise<SessionOutcome>((resolve) => {
@@ -209,20 +225,20 @@ export function startDevSession(
     kind: 'dev',
     cwd: worktree,
     logPath,
-    args: buildAgentArgs({
-      prompt: input.reworkFindings
-        ? buildReworkPrompt(input.brief, { id: input.id, branch: input.branch }, input.reworkFindings)
-        : input.fixFailure
-          ? buildFixPrompt(input.brief, { id: input.id, branch: input.branch }, input.fixFailure)
-          : buildAgentPrompt(input.brief, { id: input.id, branch: input.branch }),
+    args: buildDevArgs({
+      brief: input.brief,
+      task: { id: input.id, branch: input.branch },
+      fixFailure: input.fixFailure,
+      reworkFindings: input.reworkFindings,
+      resumeSessionId,
       settingsPath: deps.settingsPath,
-      outputFormat: 'stream-json',
       testCommand: input.brief.testCommand,
       permissionMode: deps.config.permissionMode,
       model: deps.config.model,
       effort: deps.config.effort,
     }),
     onExit: async ({ code: exitCode }) => {
+      const logText = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
       const result = lastResultEvent(logPath);
       const sessionId = lastSessionId(logPath);
       if (sessionId) setSessionId(deps.db, input.id, sessionId);
@@ -231,6 +247,19 @@ export function startDevSession(
         durationMs: result?.durationMs ?? null,
       });
       if (result?.costUsd) deps.runCostUsd = (deps.runCostUsd ?? 0) + result.costUsd;
+
+      // The stored session may be gone (cleaned up, another machine). Retry once as a
+      // fresh session; sessionMode 'fresh' on the retry rules out a loop.
+      const missingSession =
+        resumeSessionId !== null &&
+        input.sessionMode !== 'fresh' &&
+        /No conversation found|Session .* not found/i.test(logText);
+      if (missingSession) {
+        startDevSession(deps, { ...input, sessionMode: 'fresh' }).done.catch(() => undefined);
+        resolveDone({ taskId: input.id, kind: 'dev', exitCode });
+        return;
+      }
+
       const current = getTask(deps.db, input.id);
       const failed = exitCode !== 0 || result === null;
       if (failed) {
@@ -276,6 +305,10 @@ export function startDevSession(
   return { pid, done };
 }
 
+/**
+ * The auditor always starts a new session: it must not inherit the implementer's
+ * context, so buildAuditArgs never gets --resume. Do not "fix" this asymmetry.
+ */
 export function startAuditSession(
   deps: OrchestratorDeps,
   input: { id: string; brief: Brief },

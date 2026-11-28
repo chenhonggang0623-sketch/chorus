@@ -197,6 +197,57 @@ test('the concurrency slot stays busy while the tests run', async () => {
   assert.equal(h.deps.registry.isRunning('t1'), false);
 });
 
+const argsScript = [
+  `printf '%s' "$*" | tr '\\n' ' ' >> args.log; echo >> args.log`,
+  `echo '{"type":"system","session_id":"sess-9"}'`,
+  `echo '{"type":"result","result":"done","total_cost_usd":0.42,"duration_ms":1234}'`,
+].join('\n');
+
+test('a repair session resumes the stored session id', async () => {
+  const h = harness(argsScript);
+  const { done } = startDevSession(h.deps, { id: 't1', brief: { ...brief, testCommand: 'false' }, branch: 'orch/t1' });
+  await done;
+  const argsPath = join(h.worktrees, 't1', 'args.log');
+  for (let i = 0; i < 100; i++) {
+    const lines = existsSync(argsPath) ? readFileSync(argsPath, 'utf8').trim().split('\n') : [];
+    if (lines.length >= 2) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const lines = readFileSync(argsPath, 'utf8').trim().split('\n');
+  assert.equal(lines[0].includes('--resume'), false);
+  assert.match(lines[1], /--resume sess-9/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+});
+
+const missingSessionScript = [
+  `printf '%s' "$*" | tr '\\n' ' ' >> args.log; echo >> args.log`,
+  `case "$*" in`,
+  `  *--resume*) echo "No conversation found with session ID: sess-9"; exit 1;;`,
+  `esac`,
+  `echo '{"type":"system","session_id":"sess-10"}'`,
+  `echo '{"type":"result","result":"done","total_cost_usd":0.1,"duration_ms":10}'`,
+].join('\n');
+
+test('a missing resume target retries once as a fresh session', async () => {
+  const h = harness(missingSessionScript);
+  const onceBrief = { ...brief, testCommand: 'test -f once || { touch once; exit 1; }' };
+  const { done } = startDevSession(h.deps, { id: 't1', brief: onceBrief, branch: 'orch/t1' });
+  await done;
+  const argsPath = join(h.worktrees, 't1', 'args.log');
+  for (let i = 0; i < 150; i++) {
+    const task = getTask(h.db, 't1');
+    const lines = existsSync(argsPath) ? readFileSync(argsPath, 'utf8').trim().split('\n') : [];
+    if (task.testStatus === 'pass' && lines.length >= 3) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const lines = readFileSync(argsPath, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 3);
+  assert.match(lines[1], /--resume/);
+  assert.equal(lines[2].includes('--resume'), false);
+  assert.equal(getTask(h.db, 't1').testStatus, 'pass');
+  assert.equal(getTask(h.db, 't1').sessionId, 'sess-10');
+});
+
 test('a failing test after a stop does not start a repair session', async () => {
   const h = harness(devScript);
   const { done } = startDevSession(h.deps, {
