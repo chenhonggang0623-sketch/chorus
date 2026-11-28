@@ -7,7 +7,13 @@ import { join } from 'node:path';
 import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import { openDb } from '../src/core/db.ts';
 import { createTask, getTask, recordTestRun, transition } from '../src/core/tasks.ts';
-import { SessionRegistry, startAuditSession, startDevSession, stopSession } from '../src/core/orchestrator.ts';
+import {
+  SessionRegistry,
+  startAuditSession,
+  startDevSession,
+  stopSession,
+  type OrchestratorDeps,
+} from '../src/core/orchestrator.ts';
 import type { Brief } from '../src/core/brief.ts';
 
 const brief: Brief = {
@@ -51,21 +57,16 @@ function harness(script: string) {
   mkdirSync(join(worktrees, 't1'), { recursive: true });
   gitRepo(join(worktrees, 't1'));
   createTask(db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths: ['src/**'], testCommand: 'true' });
-  return {
-    root,
+  const deps: OrchestratorDeps = {
     db,
     taskDir,
     worktrees,
-    deps: {
-      db,
-      taskDir,
-      worktrees,
-      registry: new SessionRegistry(),
-      bin: fakeBin(script),
-      config: { ...DEFAULT_CONFIG, copyToWorktree: [] },
-      settingsPath: join(root, 'settings.json'),
-    },
+    registry: new SessionRegistry(),
+    bin: fakeBin(script),
+    config: { ...DEFAULT_CONFIG, copyToWorktree: [] },
+    settingsPath: join(root, 'settings.json'),
   };
+  return { root, db, taskDir, worktrees, deps };
 }
 
 const devScript = [
@@ -329,6 +330,62 @@ test('the audit gate refuses an out-of-scope branch without spending a session',
   assert.equal(getTask(h.db, 't1').status, 'needs-human');
   assert.equal(existsSync(join(h.taskDir, 't1', 'audit.log')), false);
   assert.match(readFileSync(join(h.taskDir, 't1', 'audit.md'), 'utf8'), /before audit/);
+});
+
+test('a repair session keeps the concurrency slot it replaced', async () => {
+  const h = harness(
+    [`sleep 0.5`, `echo '{"type":"system","session_id":"sess-9"}'`, `echo '{"type":"result","result":"done"}'`].join(
+      '\n',
+    ),
+  );
+  const { done } = startDevSession(h.deps, { id: 't1', brief: { ...brief, testCommand: 'false' }, branch: 'orch/t1' });
+  await done;
+  // the first session has exited but its repair is attached under the same id
+  assert.equal(h.deps.registry.isRunning('t1'), true);
+  for (let i = 0; i < 100 && h.deps.registry.isRunning('t1'); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(h.deps.registry.isRunning('t1'), false);
+});
+
+test('a dev session that outlives the timeout is killed and needs a human', async () => {
+  const h = harness('sleep 5');
+  h.deps.sessionTimeoutMs = 150;
+  const started = Date.now();
+  const { done } = startDevSession(h.deps, { id: 't1', brief, branch: 'orch/t1' });
+  const outcome = await done;
+  assert.equal(outcome.timedOut, true);
+  assert.equal(getTask(h.db, 't1').status, 'needs-human');
+  assert.ok(Date.now() - started < 3000);
+});
+
+test('an audit that outlives the timeout writes a report and needs a human', async () => {
+  const h = harness('sleep 5');
+  h.deps.auditTimeoutMs = 150;
+  transition(h.db, 't1', 'running');
+  recordTestRun(h.db, 't1', 'pass');
+  seedTestLog(h);
+  const { done } = startAuditSession(h.deps, { id: 't1', brief });
+  const outcome = await done;
+  assert.equal(outcome.timedOut, true);
+  assert.equal(outcome.verdict, null);
+  assert.equal(getTask(h.db, 't1').status, 'needs-human');
+  assert.match(readFileSync(join(h.taskDir, 't1', 'audit.md'), 'utf8'), /timed out/i);
+});
+
+test('session.pid exists while a session runs and is removed after it', async () => {
+  const h = harness('sleep 1');
+  const pidPath = join(h.taskDir, 't1', 'session.pid');
+  const { done } = startDevSession(h.deps, { id: 't1', brief, branch: 'orch/t1' });
+  for (let i = 0; i < 100 && !existsSync(pidPath); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(existsSync(pidPath), true);
+  await done;
+  for (let i = 0; i < 100 && existsSync(pidPath); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(existsSync(pidPath), false);
 });
 
 test('a failing test after a stop does not start a repair session', async () => {

@@ -90,7 +90,7 @@ function rowToTask(row: TaskRow): Task {
   };
 }
 
-function appendEvent(db: DatabaseSync, taskId: string, type: string, payload?: unknown): void {
+export function appendEvent(db: DatabaseSync, taskId: string, type: string, payload?: unknown): void {
   db.prepare('INSERT INTO events (task_id, ts, type, payload) VALUES (?, ?, ?, ?)').run(
     taskId,
     new Date().toISOString(),
