@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { streamSSE } from 'hono/streaming';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -10,6 +11,7 @@ import { hasConfirmMarker, setConfirmMarker } from '../core/confirm.ts';
 import { describeConflicts, findConflicts } from '../core/conflicts.ts';
 import { listDrafts, insertDrafts, removeDraft, removeDrafts, updateDraft } from '../core/drafts.ts';
 import { git } from '../core/git.ts';
+import { BadInput, assertTaskId, repoFileIn, taskDirIn } from '../core/ids.ts';
 import { buildSplitArgs } from '../core/launcher.ts';
 import { initialOffset, readChunk } from '../core/logstream.ts';
 import { mergeTask, precheckMerge } from '../core/merge.ts';
@@ -25,10 +27,13 @@ import { budgetVerdict } from '../core/budget.ts';
 import { buildSplitPrompt, parseSplit } from '../core/split.ts';
 import { canTransition, createTask, getTask, transition, type Task, type TaskStatus } from '../core/tasks.ts';
 import { createWorktree } from '../core/worktree.ts';
+import { securityMiddleware } from './guard.ts';
 
 export interface ServerDeps extends OrchestratorDeps {
   repo: string;
   paths: Paths;
+  /** Host names accepted in the Host header; loopback names are always accepted. */
+  allowedHosts?: string[];
 }
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'web');
@@ -36,7 +41,7 @@ const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const STATUS_ORDER: TaskStatus[] = ['running', 'auditing'];
 
 function taskDirOf(deps: ServerDeps, id: string): string {
-  return join(deps.paths.tasks, id);
+  return taskDirIn(deps.paths.tasks, id);
 }
 
 /** A brief-only task counts as a confirmed 任务书 once the marker exists; without it the card is still a draft. */
@@ -206,6 +211,13 @@ function runningCount(deps: ServerDeps): number {
 export function createApp(deps: ServerDeps): Hono {
   const app = new Hono();
 
+  app.use('*', securityMiddleware(deps.allowedHosts));
+  app.onError((err, c) => {
+    if (err instanceof BadInput) return c.json({ ok: false, errors: [err.message] }, 400);
+    if (err instanceof HTTPException) return c.json({ ok: false, errors: [err.message] }, err.status);
+    return c.json({ ok: false, errors: [err.message] }, 500);
+  });
+
   app.get('/api/tasks', (c) => c.json({ tasks: listTasks(deps), running: deps.registry.list() }));
 
   app.get('/api/overview', (c) => {
@@ -263,7 +275,7 @@ export function createApp(deps: ServerDeps): Hono {
     const body = (await c.req.json()) as { requirement?: string; file?: string };
     let requirement = (body.requirement ?? '').trim();
     if (!requirement && body.file) {
-      const path = join(deps.repo, body.file);
+      const path = repoFileIn(deps.repo, body.file);
       if (!existsSync(path)) return c.json({ ok: false, errors: [`no such file: ${body.file}`] }, 400);
       requirement = readFileSync(path, 'utf8');
     }
@@ -298,6 +310,7 @@ export function createApp(deps: ServerDeps): Hono {
     const id = Number(c.req.param('id'));
     const body = (await c.req.json()) as { taskId?: string; brief?: Brief; reason?: string };
     if (!body.taskId || !body.brief) return c.json({ ok: false, errors: ['taskId and brief required'] }, 400);
+    assertTaskId(body.taskId);
     const errors = validateBrief(body.brief);
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
     const updated = updateDraft(deps.db, id, { taskId: body.taskId, brief: body.brief, reason: body.reason });
@@ -319,6 +332,7 @@ export function createApp(deps: ServerDeps): Hono {
     if (picked.length !== ids.length) return c.json({ ok: false, errors: ['unknown draft id'] }, 404);
 
     for (const draft of picked) {
+      assertTaskId(draft.taskId);
       const errors = validateBrief(draft.brief);
       if (errors.length > 0) return c.json({ ok: false, errors: errors.map((e) => `${draft.taskId}: ${e}`) }, 400);
     }
@@ -339,7 +353,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.put('/api/tasks/:id/brief', async (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const body = (await c.req.json()) as Partial<Brief> & { confirm?: boolean };
     const brief: Brief = {
       goal: body.goal ?? '',
@@ -360,7 +374,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.get('/api/tasks/:id', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const brief = readBriefIfAny(deps, id);
     if (!brief) return c.json({ error: `missing brief for ${id}` }, 404);
     let task: Task | null = null;
@@ -404,7 +418,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.get('/api/tasks/:id/log/:kind', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const kind = c.req.param('kind') === 'audit' ? 'audit.log' : 'session.log';
     const offset = Number(c.req.query('offset') ?? 0);
     const chunk = readChunk(join(taskDirOf(deps, id), kind), Number.isFinite(offset) ? offset : 0);
@@ -412,7 +426,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.get('/api/tasks/:id/stream/:kind', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const kind = c.req.param('kind') === 'audit' ? 'audit.log' : 'session.log';
     const path = join(taskDirOf(deps, id), kind);
     const start = Number(c.req.query('offset') ?? initialOffset(path));
@@ -446,6 +460,7 @@ export function createApp(deps: ServerDeps): Hono {
     const briefs = new Map<string, Brief>();
     const errors: string[] = [];
     for (const id of ids) {
+      assertTaskId(id);
       const brief = readBriefIfAny(deps, id);
       if (!brief) {
         errors.push(`missing brief for ${id}`);
@@ -518,13 +533,13 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.post('/api/tasks/:id/stop', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const stopped = stopSession(deps, id);
     return c.json({ ok: true, stopped });
   });
 
   app.post('/api/tasks/:id/audit', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const brief = readBriefIfAny(deps, id);
     if (!brief) return c.json({ ok: false, errors: [`missing brief for ${id}`] }, 400);
     try {
@@ -543,7 +558,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.post('/api/tasks/:id/merge', async (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     let task: Task;
     try {
       task = getTask(deps.db, id);

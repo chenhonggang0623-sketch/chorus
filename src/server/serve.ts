@@ -13,15 +13,18 @@ export interface ServeOptions {
   repo: string;
   host: string;
   port: number;
+  /** Extra Host header names to accept; loopback names always work. */
+  allowedHosts?: string[];
 }
 
-export function buildDeps(repo: string): ServerDeps {
+export function buildDeps(repo: string, allowedHosts: string[] = []): ServerDeps {
   const paths: Paths = chorusPaths(repo);
   const db = openDb(paths.db);
   return {
     repo,
     paths,
     db,
+    allowedHosts,
     taskDir: paths.tasks,
     worktrees: paths.worktrees,
     registry: new SessionRegistry(),
@@ -36,7 +39,7 @@ export function serveStatePath(repo: string): string {
 }
 
 export function startServer(options: ServeOptions): { deps: ServerDeps; close: () => void } {
-  const deps = buildDeps(options.repo);
+  const deps = buildDeps(options.repo, options.allowedHosts);
   // A killed server leaves its sessions running; adopt them before serving so the
   // board never shows a task as running with nothing behind it.
   let orphans = reconcileTasks(deps);
