@@ -36,8 +36,10 @@ export function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    // EPERM means the process exists but belongs to someone else; treat it as alive
+    // like lock.ts does, so we never declare a live session dead.
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 

@@ -42,8 +42,8 @@ test('buildAgentArgs allows edits and commits but denies push and hard reset', (
   const denied = valueOf(args, '--disallowedTools');
   assert.match(allowed, /Edit/);
   assert.match(allowed, /Bash\(git commit \*\)/);
-  assert.match(denied, /Bash\(git push \*\)/);
-  assert.match(denied, /Bash\(git reset --hard \*\)/);
+  assert.match(denied, /Bash\(git push:\*\)/);
+  assert.match(denied, /Bash\(git reset --hard:\*\)/);
 });
 
 const devBase = {
@@ -113,7 +113,7 @@ test('buildAgentArgs can run in bypassPermissions for parity', () => {
     permissionMode: 'bypassPermissions',
   });
   assert.equal(valueOf(args, '--permission-mode'), 'bypassPermissions');
-  assert.match(valueOf(args, '--disallowedTools'), /Bash\(git push \*\)/);
+  assert.match(valueOf(args, '--disallowedTools'), /Bash\(git push:\*\)/);
 });
 
 test('buildAgentArgs passes the configured model and effort', () => {

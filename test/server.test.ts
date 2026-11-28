@@ -8,7 +8,7 @@ import { chorusPaths, DEFAULT_CONFIG } from '../src/core/config.ts';
 import { openDb } from '../src/core/db.ts';
 import { formatBrief, type Brief } from '../src/core/brief.ts';
 import { SessionRegistry } from '../src/core/orchestrator.ts';
-import { createApp, listTasks, type ServerDeps } from '../src/server/app.ts';
+import { boardColumn, createApp, listTasks, type ServerDeps } from '../src/server/app.ts';
 
 const brief: Brief = {
   goal: 'Add pagination',
@@ -60,6 +60,13 @@ function setup(): ServerDeps {
     settingsPath: join(paths.root, 'agent-settings.json'),
   };
 }
+
+test('the board keeps a task with a live session under running', () => {
+  assert.equal(boardColumn('running', 'pass', 'session'), 'running');
+  assert.equal(boardColumn('running', 'pass', 'testing'), 'needAudit');
+  assert.equal(boardColumn('running', 'pass', null), 'needAudit');
+  assert.equal(boardColumn('running', 'fail', null), 'running');
+});
 
 test('listTasks shows a brief-only task as draft', () => {
   const deps = setup();

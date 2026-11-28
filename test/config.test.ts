@@ -68,10 +68,16 @@ test('loadRepoConfig defaults the timeouts and accepts zero as "no timeout"', ()
   assert.equal(defaults.sessionTimeoutMinutes, 90);
   assert.equal(defaults.auditTimeoutMinutes, 30);
 
-  writeFileSync(configPath, JSON.stringify({ sessionTimeoutMinutes: 0, auditTimeoutMinutes: 15 }));
+  assert.equal(defaults.testTimeoutMinutes, 30);
+
+  writeFileSync(
+    configPath,
+    JSON.stringify({ sessionTimeoutMinutes: 0, auditTimeoutMinutes: 15, testTimeoutMinutes: 0 }),
+  );
   const custom = loadRepoConfig(paths);
   assert.equal(custom.sessionTimeoutMinutes, 0);
   assert.equal(custom.auditTimeoutMinutes, 15);
+  assert.equal(custom.testTimeoutMinutes, 0);
 
   writeFileSync(configPath, JSON.stringify({ sessionTimeoutMinutes: -1, auditTimeoutMinutes: 'x' }));
   const invalid = loadRepoConfig(paths);

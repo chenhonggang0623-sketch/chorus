@@ -1,5 +1,15 @@
 import type { Brief } from './brief.ts';
 
+/** A prompt goes through argv; keep the diff well under the platform's ARG_MAX. */
+export const MAX_DIFF_BYTES = 256 * 1024;
+
+function capped(text: string): string {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= MAX_DIFF_BYTES) return text;
+  const head = buf.subarray(0, MAX_DIFF_BYTES).toString('utf8');
+  return `${head}\n[... diff truncated at ${MAX_DIFF_BYTES} bytes; judge the change from the part shown ...]`;
+}
+
 export function buildAuditPrompt(input: {
   brief: Brief;
   diff: string;
@@ -24,7 +34,7 @@ export function buildAuditPrompt(input: {
 
 ## Diff (base...HEAD)
 \`\`\`diff
-${diff}
+${capped(diff)}
 \`\`\`
 
 ## Test evidence (raw, produced by the server)

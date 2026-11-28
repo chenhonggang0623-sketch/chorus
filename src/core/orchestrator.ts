@@ -274,6 +274,15 @@ export function startDevSession(
   }
   markStarted(deps.db, input.id);
 
+  // The tasks row freezes the contract at creation; a later brief edit must not
+  // change what this task is allowed or tested with.
+  const brief: Brief = {
+    ...input.brief,
+    base: task.base,
+    allowedPaths: task.allowedPaths,
+    testCommand: task.testCommand,
+  };
+  const frozen = { ...input, brief };
   const isRepair = Boolean(input.fixFailure || input.reworkFindings || input.manualPrompt);
   const resumeSessionId =
     isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
@@ -289,19 +298,19 @@ export function startDevSession(
     cwd: worktree,
     logPath,
     args: buildDevArgs({
-      brief: input.brief,
+      brief,
       task: { id: input.id, branch: input.branch },
       fixFailure: input.fixFailure,
       reworkFindings: input.reworkFindings,
       manualPrompt: input.manualPrompt,
       resumeSessionId,
       settingsPath: deps.settingsPath,
-      testCommand: input.brief.testCommand,
+      testCommand: brief.testCommand,
       permissionMode: deps.config.permissionMode,
       model: deps.config.model,
       effort: deps.config.effort,
     }),
-    onExit: (exit) => handleDevExit(deps, input, exit, resolveDone),
+    onExit: (exit) => handleDevExit(deps, frozen, exit, resolveDone),
   });
 
   return { pid, done };
@@ -322,6 +331,12 @@ export async function handleDevExit(
   const worktree = join(deps.worktrees, input.id);
   const logPath = join(deps.taskDir, input.id, 'session.log');
   const { code: exitCode, timedOut } = exit;
+  const brief: Brief = {
+    ...input.brief,
+    base: task.base,
+    allowedPaths: task.allowedPaths,
+    testCommand: task.testCommand,
+  };
   const isRepair = Boolean(input.fixFailure || input.reworkFindings || input.manualPrompt);
   const resumeSessionId = isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
 
@@ -390,9 +405,10 @@ export async function handleDevExit(
   const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
   const test = await runTestCommand({
     cwd: worktree,
-    command: input.brief.testCommand,
+    command: brief.testCommand,
     logPath: join(deps.taskDir, input.id, 'test.log'),
     head,
+    timeoutMs: deps.config.testTimeoutMinutes * 60_000,
   });
   const afterTest = recordTestRun(deps.db, input.id, test.ok ? 'pass' : 'fail');
 
@@ -406,7 +422,7 @@ export async function handleDevExit(
       bumpTestAttempts(deps.db, input.id);
       const fix = startDevSession(deps, {
         id: input.id,
-        brief: input.brief,
+        brief,
         branch: input.branch,
         fixFailure: test.tail,
       });
@@ -501,7 +517,12 @@ export function startAuditSession(
     logPath,
     args: buildAuditArgs({
       prompt: buildAuditPrompt({
-        brief: input.brief,
+        brief: {
+          ...input.brief,
+          base: task.base,
+          allowedPaths: task.allowedPaths,
+          testCommand: task.testCommand,
+        },
         diff,
         testEvidence: segment.body,
         runsSummary: runsSummary(testLogPath),

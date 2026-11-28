@@ -300,6 +300,7 @@ async function cmdMerge(id: string | undefined): Promise<void> {
       testCommand: task.testCommand,
       testLogPath: join(taskDir(paths, id), 'test.log'),
       allowedPaths: [...task.allowedPaths, ...loadRepoConfig(paths).copyToWorktree],
+      testTimeoutMs: loadRepoConfig(paths).testTimeoutMinutes * 60_000,
     });
   } catch (err) {
     die((err as Error).message);
