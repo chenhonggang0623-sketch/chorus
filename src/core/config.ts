@@ -49,10 +49,16 @@ export interface RepoConfig {
   split: SplitConfig;
   budget: BudgetConfig;
   copyToWorktree: string[];
+  /** Longest a dev session may run, in minutes; 0 disables the timeout. */
+  sessionTimeoutMinutes: number;
+  /** Longest an audit session may run, in minutes; 0 disables the timeout. */
+  auditTimeoutMinutes: number;
 }
 
 export const DEFAULT_MAX_CONCURRENT = 3;
 export const DEFAULT_MAX_BRIEFS = 4;
+export const DEFAULT_SESSION_TIMEOUT_MINUTES = 90;
+export const DEFAULT_AUDIT_TIMEOUT_MINUTES = 30;
 
 function readEffort(value: unknown): Effort | undefined {
   return typeof value === 'string' && (EFFORTS as string[]).includes(value) ? (value as Effort) : undefined;
@@ -64,6 +70,10 @@ function readModel(value: unknown): string | undefined {
 
 function readPositiveInt(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+function readNonNegativeInt(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback;
 }
 
 function readCap(value: unknown): number | null {
@@ -85,6 +95,8 @@ export const DEFAULT_CONFIG: RepoConfig = {
   split: { maxBriefs: DEFAULT_MAX_BRIEFS },
   budget: { perTaskUsd: null, perRunUsd: null, onExceed: 'warn' },
   copyToWorktree: ['.claude', 'CLAUDE.md', 'AGENTS.md', '.mcp.json', '.env', '.env.local'],
+  sessionTimeoutMinutes: DEFAULT_SESSION_TIMEOUT_MINUTES,
+  auditTimeoutMinutes: DEFAULT_AUDIT_TIMEOUT_MINUTES,
 };
 
 export function findRepoRoot(cwd: string = process.cwd()): string {
@@ -160,6 +172,8 @@ export function loadRepoConfig(paths: Paths): RepoConfig {
     copyToWorktree: Array.isArray(raw.copyToWorktree)
       ? raw.copyToWorktree
       : [...DEFAULT_CONFIG.copyToWorktree],
+    sessionTimeoutMinutes: readNonNegativeInt(raw.sessionTimeoutMinutes, DEFAULT_SESSION_TIMEOUT_MINUTES),
+    auditTimeoutMinutes: readNonNegativeInt(raw.auditTimeoutMinutes, DEFAULT_AUDIT_TIMEOUT_MINUTES),
   };
 }
 
