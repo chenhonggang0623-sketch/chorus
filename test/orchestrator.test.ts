@@ -136,12 +136,23 @@ test('an audit is refused while the tests are not green', () => {
   assert.throws(() => startAuditSession(h.deps, { id: 't1', brief }), /green test run is required/);
 });
 
+function seedTestLog(h: ReturnType<typeof harness>, head?: string, body = '# EXIT 0'): void {
+  const sha =
+    head ??
+    spawnSync('git', ['rev-parse', 'HEAD'], { cwd: join(h.worktrees, 't1'), encoding: 'utf8' }).stdout.trim();
+  writeFileSync(
+    join(h.taskDir, 't1', 'test.log'),
+    `===== RUN 2026-01-01T00:00:00.000Z head=${sha} true\n${body}\n`,
+  );
+}
+
 test('an audit session writes audit.md and passes the task on VERDICT: PASS', async () => {
   const h = harness(
     `echo '{"type":"result","result":"VERDICT: PASS","total_cost_usd":0.1,"duration_ms":10}'`,
   );
   transition(h.db, 't1', 'running');
   recordTestRun(h.db, 't1', 'pass');
+  seedTestLog(h);
   const { done } = startAuditSession(h.deps, { id: 't1', brief });
   await done;
   const task = getTask(h.db, 't1');
@@ -156,6 +167,7 @@ test('an audit session without a verdict needs a human', async () => {
   const h = harness(`echo '{"type":"result","result":"no idea"}'`);
   transition(h.db, 't1', 'running');
   recordTestRun(h.db, 't1', 'pass');
+  seedTestLog(h);
   const { done } = startAuditSession(h.deps, { id: 't1', brief });
   await done;
   assert.equal(getTask(h.db, 't1').status, 'needs-human');
@@ -258,6 +270,40 @@ function commitFile(cwd: string, name: string): void {
   run('add', '.');
   run('commit', '-m', `add ${name}`);
 }
+
+test('the freshness gate refuses a test log from an older HEAD', async () => {
+  const h = harness(devScript);
+  transition(h.db, 't1', 'running');
+  recordTestRun(h.db, 't1', 'pass');
+  seedTestLog(h, 'deadbeef');
+  const { done } = startAuditSession(h.deps, { id: 't1', brief });
+  const outcome = await done;
+  assert.equal(outcome.verdict, null);
+  assert.equal(getTask(h.db, 't1').status, 'needs-human');
+  assert.equal(existsSync(join(h.taskDir, 't1', 'audit.log')), false);
+  assert.match(readFileSync(join(h.taskDir, 't1', 'audit.md'), 'utf8'), /freshness gate/i);
+});
+
+test('the audit prompt gets the server evidence and the self-report', async () => {
+  const h = harness(
+    [
+      `printf '%s' "$*" > audit-args.log`,
+      `echo '{"type":"result","result":"VERDICT: PASS"}'`,
+    ].join('\n'),
+  );
+  transition(h.db, 't1', 'running');
+  recordTestRun(h.db, 't1', 'pass');
+  seedTestLog(h, undefined, 'FAIL one test failed\n# EXIT 1');
+  writeFileSync(join(h.worktrees, 't1', 'result.md'), 'all tests pass\n');
+  const { done } = startAuditSession(h.deps, { id: 't1', brief });
+  await done;
+  const prompt = readFileSync(join(h.worktrees, 't1', 'audit-args.log'), 'utf8');
+  assert.match(prompt, /Test evidence \(raw, produced by the server\)/);
+  assert.match(prompt, /FAIL one test failed/);
+  assert.match(prompt, /Implementer's self-report/);
+  assert.match(prompt, /all tests pass/);
+  assert.match(prompt, /If they conflict, trust test\.log\./);
+});
 
 test('an out-of-scope change stops before the tests run', async () => {
   const h = harness(argsScript);

@@ -24,7 +24,7 @@ import {
   buildAuditArgs,
   buildResumeArgs,
 } from './core/launcher.ts';
-import { spawnDetached, waitForSessionId } from './core/runner.ts';
+import { lastRunSegment, runsSummary, spawnDetached, waitForSessionId } from './core/runner.ts';
 import { buildAuditPrompt, extractResult, parseVerdict } from './core/audit.ts';
 import { mergeTask, precheckMerge, type MergeResult } from './core/merge.ts';
 import { lastAudit, recordAudit } from './core/audits.ts';
@@ -168,6 +168,16 @@ function cmdAudit(id: string | undefined): void {
       `tests are ${task.testStatus ?? 'not run'} for ${id}; run the task in the console (or fix the failures) before auditing`,
     );
   }
+  const testLogPath = join(taskDir(paths, id), 'test.log');
+  const segment = lastRunSegment(testLogPath);
+  const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
+  if (!segment) die('tests have not been run by the server yet; run chorus serve and start the task');
+  if (segment.marker.head === 'none' || segment.marker.head !== head) {
+    die(
+      `the last test run was on ${segment.marker.head}, HEAD is ${head}; re-run the task so the server tests the current HEAD`,
+    );
+  }
+
   if (task.status === 'running' || task.status === 'pass' || task.status === 'needs-human') {
     transition(db, id, 'auditing');
   }
@@ -177,13 +187,17 @@ function cmdAudit(id: string | undefined): void {
   const diff = gitOrThrow(worktree, 'diff', `${task.base}...HEAD`);
   const resultCandidates = [join(worktree, 'result.md'), join(taskDir(paths, id), 'result.md')];
   const resultPath = resultCandidates.find((path) => existsSync(path));
-  const testOutput = resultPath
-    ? readFileSync(resultPath, 'utf8')
-    : '(no result.md was produced)';
+  const resultMd = resultPath ? readFileSync(resultPath, 'utf8') : undefined;
 
   const config = loadRepoConfig(paths);
   const run = spawnSync(BIN, buildAuditArgs({
-    prompt: buildAuditPrompt({ brief, diff, testOutput }),
+    prompt: buildAuditPrompt({
+      brief,
+      diff,
+      testEvidence: segment.body,
+      runsSummary: runsSummary(testLogPath),
+      resultMd,
+    }),
     settingsPath: paths.settings,
     model: config.model,
     auditEffort: config.auditEffort,
