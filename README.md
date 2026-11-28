@@ -179,8 +179,8 @@ needs-human → running | auditing | merged（人工处置后重跑）
 - deny 是护栏，不是边界：常见形式的 `git push`、`git reset --hard`、`rm -rf` 会被拦，但前缀变体（`command git push`、`sh -c '…'`）拦不住。整个项目默认 `bypassPermissions`，真正的边界是"谁能访问这个端口"。
 - 会话只提交改动的源码与配置文件；`result.md` 等产物一律不提交
 - `merge` 拒绝已提交 `result.md` 的分支；rebase 前把 untracked 产物挪开，结束后还原
-- brief 的 `allowed paths` 是白名单，由代码在测试前、审计前、合并前各判定一次；重命名不再隐藏被删除的旧路径，未跟踪文件也算
-- 审计结论绑定被审的那个 commit；之后再有提交，合并前必须重新审计
+- brief 的 `allowed paths` 是白名单，由代码在测试前、审计前、合并前各判定一次；重命名不再隐藏被删除的旧路径。未跟踪文件不进合并，测试命令留下的构建产物不会阻塞合并
+- 审计结论绑定被审的那个 commit；审计会话运行期间分支再有提交，该次审计作废并转人工，合并前必须重新审计
 - bypass 模式不防提示注入，只在可信仓库、本机或隔离环境使用。Claude Code 文档原文："`bypassPermissions` offers no protection against prompt injection or unintended actions."
 - 测试证据（`test.log`）由服务器写，但会话在 bypass 模式下有权改写它：它防模型幻觉，不防故意造假。
 - chorus 不推送任何东西；何时推给 CI 由你决定

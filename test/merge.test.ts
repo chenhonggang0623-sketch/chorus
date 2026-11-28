@@ -273,7 +273,7 @@ test('a rename cannot hide a deletion outside the allowed paths', async () => {
   assert.equal(sh(repo, 'rev-list', '--merges', '--count', 'HEAD'), '0');
 });
 
-test('an untracked file outside the allowed paths blocks the merge', async () => {
+test('test artifacts left untracked do not block the merge', async () => {
   const repo = makeRepo();
   const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
   const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
@@ -281,16 +281,15 @@ test('an untracked file outside the allowed paths blocks the merge', async () =>
   writeFileSync(join(wt.path, 'src', 'a.ts'), 'export {};\n');
   sh(wt.path, 'add', '.');
   sh(wt.path, 'commit', '-qm', 'feat');
-  writeFileSync(join(wt.path, 'notes.txt'), 'scratch\n');
-  await assert.rejects(
-    mergeTask(repo, {
-      worktreePath: wt.path,
-      branch: 'orch/t1',
-      base: 'dev-ai',
-      allowedPaths: ['src/**'],
-    }),
-    /untracked/,
-  );
+  // e.g. a coverage report the test command produced
+  writeFileSync(join(wt.path, 'coverage.txt'), 'scratch\n');
+  const result = await mergeTask(repo, {
+    worktreePath: wt.path,
+    branch: 'orch/t1',
+    base: 'dev-ai',
+    allowedPaths: ['src/**'],
+  });
+  assert.deepEqual(result, { merged: true, conflicts: false });
 });
 
 test('the merge-side gate refuses changes outside the allowed paths', async () => {
