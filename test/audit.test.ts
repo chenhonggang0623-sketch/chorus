@@ -27,6 +27,23 @@ test('parseVerdict reads a verdict inside the JSON envelope', () => {
 test('parseVerdict returns null when no verdict exists', () => {
   assert.equal(parseVerdict('looks fine to me'), null);
   assert.equal(parseVerdict('VERDICT: MAYBE'), null);
+  assert.equal(parseVerdict('VERDICT: PASSING'), null);
+  assert.equal(parseVerdict('VERDICT: BLOCKED'), null);
+});
+
+test('parseVerdict tolerates markdown around the verdict line', () => {
+  assert.equal(parseVerdict('**VERDICT: PASS**\nall good'), 'PASS');
+  assert.equal(parseVerdict('VERDICT: PASS — reasons below'), 'PASS');
+  assert.equal(parseVerdict('- VERDICT: BLOCK\nfound a race'), 'BLOCK');
+  assert.equal(parseVerdict('VERDICT：PASS'), 'PASS');
+  assert.equal(parseVerdict('> VERDICT: PASS'), 'PASS');
+});
+
+test('parseVerdict reads the verdict in the first twelve non-empty lines only', () => {
+  const early = `intro\n\nmore context\nVERDICT: BLOCK\ndetails`;
+  assert.equal(parseVerdict(early), 'BLOCK');
+  const late = `${Array.from({ length: 20 }, (_, i) => `line ${i}`).join('\n')}\nVERDICT: PASS`;
+  assert.equal(parseVerdict(late), null);
 });
 
 test('buildAuditPrompt includes the brief, the diff and the test output', () => {

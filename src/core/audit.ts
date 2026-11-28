@@ -75,9 +75,18 @@ export function extractResult(stdout: string): string {
   return stdout;
 }
 
+const VERDICT_RE = /VERDICT\s*[:：]\s*[`*_\s]*(PASS|BLOCK)\b/i;
+
 export function parseVerdict(stdout: string): 'PASS' | 'BLOCK' | null {
   const text = extractResult(stdout);
-  const matches = [...text.matchAll(/^VERDICT:\s*(PASS|BLOCK)\s*$/gm)];
-  if (matches.length === 0) return null;
-  return matches[matches.length - 1][1] as 'PASS' | 'BLOCK';
+  const lines = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 12);
+  for (const line of lines) {
+    const match = line.match(VERDICT_RE);
+    if (match) return match[1].toUpperCase() as 'PASS' | 'BLOCK';
+  }
+  return null;
 }
