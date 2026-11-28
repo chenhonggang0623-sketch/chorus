@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { streamSSE } from 'hono/streaming';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -10,6 +11,7 @@ import { hasConfirmMarker, setConfirmMarker } from '../core/confirm.ts';
 import { describeConflicts, findConflicts } from '../core/conflicts.ts';
 import { listDrafts, insertDrafts, removeDraft, removeDrafts, updateDraft } from '../core/drafts.ts';
 import { git } from '../core/git.ts';
+import { BadInput, assertTaskId, repoFileIn, taskDirIn } from '../core/ids.ts';
 import { buildSplitArgs } from '../core/launcher.ts';
 import { initialOffset, readChunk } from '../core/logstream.ts';
 import { mergeTask, precheckMerge } from '../core/merge.ts';
@@ -20,15 +22,19 @@ import {
   startDevSession,
   stopSession,
   type OrchestratorDeps,
+  type SessionPhase,
 } from '../core/orchestrator.ts';
 import { budgetVerdict } from '../core/budget.ts';
 import { buildSplitPrompt, parseSplit } from '../core/split.ts';
 import { canTransition, createTask, getTask, transition, type Task, type TaskStatus } from '../core/tasks.ts';
 import { createWorktree } from '../core/worktree.ts';
+import { securityMiddleware } from './guard.ts';
 
 export interface ServerDeps extends OrchestratorDeps {
   repo: string;
   paths: Paths;
+  /** Host names accepted in the Host header; loopback names are always accepted. */
+  allowedHosts?: string[];
 }
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'web');
@@ -36,7 +42,7 @@ const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const STATUS_ORDER: TaskStatus[] = ['running', 'auditing'];
 
 function taskDirOf(deps: ServerDeps, id: string): string {
-  return join(deps.paths.tasks, id);
+  return taskDirIn(deps.paths.tasks, id);
 }
 
 /** A brief-only task counts as a confirmed 任务书 once the marker exists; without it the card is still a draft. */
@@ -66,22 +72,38 @@ function commitCount(deps: ServerDeps, task: Task): number {
   return r.ok ? Number(r.stdout) : 0;
 }
 
-function latestAudit(deps: ServerDeps, id: string): { verdict: string; ts: string } | null {
+function latestAudit(deps: ServerDeps, id: string): { verdict: string; ts: string; headSha: string | null } | null {
   const row = deps.db
-    .prepare('SELECT verdict, ts FROM audits WHERE task_id = ? ORDER BY id DESC LIMIT 1')
-    .get(id) as { verdict: string; ts: string } | undefined;
-  return row ?? null;
+    .prepare('SELECT verdict, ts, head_sha FROM audits WHERE task_id = ? ORDER BY id DESC LIMIT 1')
+    .get(id) as { verdict: string; ts: string; head_sha: string | null } | undefined;
+  return row ? { verdict: row.verdict, ts: row.ts, headSha: row.head_sha ?? null } : null;
 }
 
 export type BoardColumn = 'draft' | 'running' | 'needAudit' | 'needsHuman' | 'readyToMerge' | 'merged';
 
-export function boardColumn(status: TaskStatus | 'draft', testStatus: 'pass' | 'fail' | null): BoardColumn {
+export function boardColumn(
+  status: TaskStatus | 'draft',
+  testStatus: 'pass' | 'fail' | null,
+  phase: SessionPhase | null = null,
+): BoardColumn {
   if (status === 'draft') return 'draft';
   if (status === 'merged') return 'merged';
   if (status === 'pass') return 'readyToMerge';
   if (status === 'blocked' || status === 'needs-human') return 'needsHuman';
-  if (status === 'running' && testStatus === 'pass') return 'needAudit';
+  // A session that is still writing code (or repairing) is running, even if the
+  // previous test run left test_status at pass.
+  if (status === 'running' && testStatus === 'pass' && phase !== 'session') return 'needAudit';
   return 'running';
+}
+
+/** Allowed paths of tasks that still own a branch; new tasks must not overlap them. */
+function activeScopes(deps: ServerDeps, exclude: string[]): Array<{ id: string; allowedPaths: string[] }> {
+  const rows = deps.db
+    .prepare("SELECT id, allowed_paths FROM tasks WHERE status IN ('queued', 'running', 'auditing', 'pass')")
+    .all() as Array<{ id: string; allowed_paths: string }>;
+  return rows
+    .filter((row) => !exclude.includes(row.id))
+    .map((row) => ({ id: row.id, allowedPaths: JSON.parse(row.allowed_paths) as string[] }));
 }
 
 export interface TaskView {
@@ -112,6 +134,7 @@ function draftIds(deps: ServerDeps): string[] {
 }
 
 export function listTasks(deps: ServerDeps): TaskView[] {
+  const sessions = new Map(deps.registry.list().map((session) => [session.taskId, session.phase]));
   const rows = deps.db.prepare('SELECT id FROM tasks').all() as Array<{ id: string }>;
   const known = new Set(rows.map((r) => r.id));
   const ids = [...known, ...draftIds(deps).filter((id) => !known.has(id))];
@@ -139,7 +162,7 @@ export function listTasks(deps: ServerDeps): TaskView[] {
       testStatus: task?.testStatus ?? null,
       testAttempts: task?.testAttempts ?? 0,
       reviewAttempts: task?.reviewAttempts ?? 0,
-      column: boardColumn(task ? task.status : 'draft', task?.testStatus ?? null),
+      column: boardColumn(task ? task.status : 'draft', task?.testStatus ?? null, sessions.get(id) ?? null),
       confirmed: task ? true : isConfirmed(deps, id),
     };
   });
@@ -206,6 +229,13 @@ function runningCount(deps: ServerDeps): number {
 export function createApp(deps: ServerDeps): Hono {
   const app = new Hono();
 
+  app.use('*', securityMiddleware(deps.allowedHosts));
+  app.onError((err, c) => {
+    if (err instanceof BadInput) return c.json({ ok: false, errors: [err.message] }, 400);
+    if (err instanceof HTTPException) return c.json({ ok: false, errors: [err.message] }, err.status);
+    return c.json({ ok: false, errors: [err.message] }, 500);
+  });
+
   app.get('/api/tasks', (c) => c.json({ tasks: listTasks(deps), running: deps.registry.list() }));
 
   app.get('/api/overview', (c) => {
@@ -263,7 +293,7 @@ export function createApp(deps: ServerDeps): Hono {
     const body = (await c.req.json()) as { requirement?: string; file?: string };
     let requirement = (body.requirement ?? '').trim();
     if (!requirement && body.file) {
-      const path = join(deps.repo, body.file);
+      const path = repoFileIn(deps.repo, body.file);
       if (!existsSync(path)) return c.json({ ok: false, errors: [`no such file: ${body.file}`] }, 400);
       requirement = readFileSync(path, 'utf8');
     }
@@ -298,6 +328,7 @@ export function createApp(deps: ServerDeps): Hono {
     const id = Number(c.req.param('id'));
     const body = (await c.req.json()) as { taskId?: string; brief?: Brief; reason?: string };
     if (!body.taskId || !body.brief) return c.json({ ok: false, errors: ['taskId and brief required'] }, 400);
+    assertTaskId(body.taskId);
     const errors = validateBrief(body.brief);
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
     const updated = updateDraft(deps.db, id, { taskId: body.taskId, brief: body.brief, reason: body.reason });
@@ -319,10 +350,14 @@ export function createApp(deps: ServerDeps): Hono {
     if (picked.length !== ids.length) return c.json({ ok: false, errors: ['unknown draft id'] }, 404);
 
     for (const draft of picked) {
+      assertTaskId(draft.taskId);
       const errors = validateBrief(draft.brief);
       if (errors.length > 0) return c.json({ ok: false, errors: errors.map((e) => `${draft.taskId}: ${e}`) }, 400);
     }
-    const conflicts = findConflicts(picked.map((d) => ({ id: d.taskId, allowedPaths: d.brief.allowedPaths })));
+    const conflicts = findConflicts([
+      ...picked.map((d) => ({ id: d.taskId, allowedPaths: d.brief.allowedPaths })),
+      ...activeScopes(deps, picked.map((d) => d.taskId)),
+    ]);
     if (conflicts.length > 0) return c.json({ ok: false, errors: [describeConflicts(conflicts)] }, 409);
 
     const existing = new Set(listTasks(deps).map((task) => task.id));
@@ -339,7 +374,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.put('/api/tasks/:id/brief', async (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const body = (await c.req.json()) as Partial<Brief> & { confirm?: boolean };
     const brief: Brief = {
       goal: body.goal ?? '',
@@ -360,7 +395,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.get('/api/tasks/:id', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const brief = readBriefIfAny(deps, id);
     if (!brief) return c.json({ error: `missing brief for ${id}` }, 404);
     let task: Task | null = null;
@@ -404,7 +439,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.get('/api/tasks/:id/log/:kind', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const kind = c.req.param('kind') === 'audit' ? 'audit.log' : 'session.log';
     const offset = Number(c.req.query('offset') ?? 0);
     const chunk = readChunk(join(taskDirOf(deps, id), kind), Number.isFinite(offset) ? offset : 0);
@@ -412,7 +447,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.get('/api/tasks/:id/stream/:kind', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const kind = c.req.param('kind') === 'audit' ? 'audit.log' : 'session.log';
     const path = join(taskDirOf(deps, id), kind);
     const start = Number(c.req.query('offset') ?? initialOffset(path));
@@ -446,6 +481,7 @@ export function createApp(deps: ServerDeps): Hono {
     const briefs = new Map<string, Brief>();
     const errors: string[] = [];
     for (const id of ids) {
+      assertTaskId(id);
       const brief = readBriefIfAny(deps, id);
       if (!brief) {
         errors.push(`missing brief for ${id}`);
@@ -460,9 +496,10 @@ export function createApp(deps: ServerDeps): Hono {
     }
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
 
-    const conflicts = findConflicts(
-      [...briefs.entries()].map(([id, brief]) => ({ id, allowedPaths: brief.allowedPaths })),
-    );
+    const conflicts = findConflicts([
+      ...[...briefs.entries()].map(([id, brief]) => ({ id, allowedPaths: brief.allowedPaths })),
+      ...activeScopes(deps, [...briefs.keys()]),
+    ]);
     if (conflicts.length > 0) {
       return c.json({ ok: false, errors: [describeConflicts(conflicts)] }, 409);
     }
@@ -517,14 +554,35 @@ export function createApp(deps: ServerDeps): Hono {
     return c.json({ ok: true, started, errors });
   });
 
+  app.post('/api/resume', async (c) => {
+    const body = (await c.req.json()) as { id?: string; prompt?: string };
+    const id = assertTaskId(body.id ?? '');
+    const brief = readBriefIfAny(deps, id);
+    if (!brief) return c.json({ ok: false, errors: [`missing brief for ${id}`] }, 400);
+    let task: Task;
+    try {
+      task = getTask(deps.db, id);
+    } catch {
+      return c.json({ ok: false, errors: [`${id} has not been started yet`] }, 400);
+    }
+    if (deps.registry.isRunning(id)) return c.json({ ok: false, errors: ['session still running'] }, 409);
+    try {
+      const session = startDevSession(deps, { id, brief, branch: task.branch, manualPrompt: body.prompt });
+      session.done.catch(() => undefined);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ ok: false, errors: [(err as Error).message] }, 400);
+    }
+  });
+
   app.post('/api/tasks/:id/stop', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const stopped = stopSession(deps, id);
     return c.json({ ok: true, stopped });
   });
 
   app.post('/api/tasks/:id/audit', (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     const brief = readBriefIfAny(deps, id);
     if (!brief) return c.json({ ok: false, errors: [`missing brief for ${id}`] }, 400);
     try {
@@ -543,7 +601,7 @@ export function createApp(deps: ServerDeps): Hono {
   });
 
   app.post('/api/tasks/:id/merge', async (c) => {
-    const id = c.req.param('id');
+    const id = assertTaskId(c.req.param('id'));
     let task: Task;
     try {
       task = getTask(deps.db, id);
@@ -553,10 +611,13 @@ export function createApp(deps: ServerDeps): Hono {
     const worktree = join(deps.worktrees, id);
     const audit = latestAudit(deps, id);
     const dirty = git(worktree, 'status', '--porcelain', '--untracked-files=no').stdout !== '';
+    const head = git(worktree, 'rev-parse', 'HEAD');
     const errors = precheckMerge({
       status: task.status,
       auditVerdict: (audit?.verdict as 'PASS' | 'BLOCK' | undefined) ?? null,
       dirty,
+      auditedHead: audit?.headSha ?? null,
+      currentHead: head.ok ? head.stdout : null,
     });
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
     try {
@@ -566,7 +627,8 @@ export function createApp(deps: ServerDeps): Hono {
         base: task.base,
         testCommand: task.testCommand,
         testLogPath: join(taskDirOf(deps, id), 'test.log'),
-        allowedPaths: task.allowedPaths,
+        allowedPaths: [...task.allowedPaths, ...deps.config.copyToWorktree],
+        testTimeoutMs: deps.config.testTimeoutMinutes * 60_000,
       });
       if (result.conflicts) return c.json({ ok: false, errors: ['merge conflicts; resolve manually'] }, 409);
       if (result.testFailed || result.baseMoved) {
@@ -584,12 +646,11 @@ export function createApp(deps: ServerDeps): Hono {
           409,
         );
       }
-      deps.db
-        .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?')
-        .run('merged', new Date().toISOString(), id);
+      transition(deps.db, id, 'merged');
       return c.json({ ok: true });
     } catch (err) {
-      return c.json({ ok: false, errors: [(err as Error).message] }, 400);
+      const message = (err as Error).message;
+      return c.json({ ok: false, errors: [message] }, /another merge/.test(message) ? 409 : 400);
     }
   });
 

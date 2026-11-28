@@ -78,18 +78,22 @@ export function runTestCommand(input: {
     });
     closeSync(fd); // the child holds its own descriptor now
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      const hard = setTimeout(() => child.kill('SIGKILL'), 5000);
-      hard.unref();
-    }, timeoutMs);
+    // timeoutMs 0 disables the timeout.
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            child.kill('SIGTERM');
+            const hard = setTimeout(() => child.kill('SIGKILL'), 5000);
+            hard.unref();
+          }, timeoutMs)
+        : undefined;
 
     let settled = false;
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       const marker = openSync(input.logPath, 'a');
       if (timedOut) writeFileSync(marker, `# TIMEOUT after ${timeoutMs}ms\n`);
       writeFileSync(marker, `# EXIT ${code ?? 'signal'}\n`);

@@ -100,6 +100,14 @@ test('the last run segment carries its own marker and body', async () => {
   assert.match(runsSummary(logPath), /1 earlier run\(s\).*passed/);
 });
 
+test('timeoutMs 0 disables the test timeout', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chorus-run-'));
+  const logPath = join(dir, 'test.log');
+  const result = await runTestCommand({ cwd: dir, command: 'sleep 0.4; exit 0', logPath, timeoutMs: 0 });
+  assert.equal(result.timedOut, false);
+  assert.equal(result.ok, true);
+});
+
 test('runTestCommand tail covers only this run', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'chorus-run-'));
   const logPath = join(dir, 'test.log');

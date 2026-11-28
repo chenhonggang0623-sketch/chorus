@@ -20,6 +20,8 @@ export interface Orphan {
   pid: number;
   kind: SessionKind;
   startedAt: string;
+  /** Binary recorded when the session started; used to detect pid reuse later. */
+  bin: string;
 }
 
 function readPidFile(path: string): PidFile | null {
@@ -89,7 +91,13 @@ export function reconcileTasks(deps: ServerDeps): Orphan[] {
     }
     deps.registry.adopt(row.id, pidFile.pid, pidFile.kind, pidFile.startedAt);
     appendEvent(deps.db, row.id, 'recovered:adopted', { pid: pidFile.pid });
-    orphans.push({ id: row.id, pid: pidFile.pid, kind: pidFile.kind, startedAt: pidFile.startedAt });
+    orphans.push({
+      id: row.id,
+      pid: pidFile.pid,
+      kind: pidFile.kind,
+      startedAt: pidFile.startedAt,
+      bin: pidFile.bin,
+    });
   }
   return orphans;
 }
@@ -130,15 +138,27 @@ function finishOrphan(deps: ServerDeps, orphan: Orphan): void {
   }
 }
 
-/** Poll adopted sessions; returns the ones still running. */
-export function pollOrphans(deps: ServerDeps, orphans: Orphan[]): Orphan[] {
+/**
+ * Poll adopted sessions; returns the ones still running. With `verify`, the
+ * process command line is checked too, so a reused pid cannot keep a finished
+ * task "running" forever.
+ */
+export function pollOrphans(deps: ServerDeps, orphans: Orphan[], verify = false): Orphan[] {
   const still: Orphan[] = [];
   for (const orphan of orphans) {
-    if (isAlive(orphan.pid)) {
+    const alive = isAlive(orphan.pid);
+    const ours = !verify || (orphan.bin !== '' && commandOf(orphan.pid).includes(basename(orphan.bin)));
+    if (alive && ours) {
       still.push(orphan);
-    } else {
-      finishOrphan(deps, orphan);
+      continue;
     }
+    if (alive) {
+      removePidFile(join(deps.taskDir, orphan.id, 'session.pid'));
+      deps.registry.detachIf(orphan.id, orphan.pid);
+      needsHuman(deps, orphan.id, 'recovered:pid-reused', orphan.pid);
+      continue;
+    }
+    finishOrphan(deps, orphan);
   }
   return still;
 }

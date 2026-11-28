@@ -47,7 +47,8 @@ const TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
 };
 
 export function canTransition(from: TaskStatus, to: TaskStatus): boolean {
-  return TRANSITIONS[from].includes(to);
+  // An unknown status (hand-edited DB) has no outgoing edges instead of throwing.
+  return (TRANSITIONS[from] ?? []).includes(to);
 }
 
 interface TaskRow {
@@ -101,21 +102,28 @@ export function appendEvent(db: DatabaseSync, taskId: string, type: string, payl
 
 export function createTask(db: DatabaseSync, input: NewTask): Task {
   const now = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO tasks (id, branch, base, status, allowed_paths, test_command, session_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    input.id,
-    input.branch,
-    input.base,
-    'queued',
-    JSON.stringify(input.allowedPaths),
-    input.testCommand,
-    null,
-    now,
-    now,
-  );
-  appendEvent(db, input.id, 'created', { branch: input.branch, base: input.base });
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `INSERT INTO tasks (id, branch, base, status, allowed_paths, test_command, session_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.id,
+      input.branch,
+      input.base,
+      'queued',
+      JSON.stringify(input.allowedPaths),
+      input.testCommand,
+      null,
+      now,
+      now,
+    );
+    appendEvent(db, input.id, 'created', { branch: input.branch, base: input.base });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return getTask(db, input.id);
 }
 
@@ -189,7 +197,19 @@ export function transition(db: DatabaseSync, id: string, next: TaskStatus): Task
   if (!canTransition(current.status, next)) {
     throw new Error(`illegal transition: ${current.status} -> ${next}`);
   }
-  db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(next, new Date().toISOString(), id);
-  appendEvent(db, id, `transition:${current.status}->${next}`);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Compare-and-set: a second process that read the same status cannot silently
+    // overwrite this one (lost update), it fails loudly instead.
+    const info = db
+      .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?')
+      .run(next, new Date().toISOString(), id, current.status);
+    if (info.changes === 0) throw new Error(`concurrent status change for ${id}; retry`);
+    appendEvent(db, id, `transition:${current.status}->${next}`);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return getTask(db, id);
 }

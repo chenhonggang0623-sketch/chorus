@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -33,10 +33,47 @@ test('createWorktree adds a branch and a checkout', () => {
 });
 
 test('precheckMerge lists every blocker', () => {
-  const errors = precheckMerge({ status: 'running', auditVerdict: null, dirty: true });
-  assert.equal(errors.length, 3);
-  assert.deepEqual(precheckMerge({ status: 'pass', auditVerdict: 'PASS', dirty: false }), []);
-  assert.deepEqual(precheckMerge({ status: 'needs-human', auditVerdict: 'PASS', dirty: false }), []);
+  const errors = precheckMerge({
+    status: 'running',
+    auditVerdict: null,
+    dirty: true,
+    auditedHead: 'aaa',
+    currentHead: 'bbb',
+  });
+  assert.equal(errors.length, 4);
+  assert.deepEqual(
+    precheckMerge({ status: 'pass', auditVerdict: 'PASS', dirty: false, auditedHead: 'aaa', currentHead: 'aaa' }),
+    [],
+  );
+  assert.deepEqual(
+    precheckMerge({
+      status: 'needs-human',
+      auditVerdict: 'PASS',
+      dirty: false,
+      auditedHead: 'aaa',
+      currentHead: 'aaa',
+    }),
+    [],
+  );
+});
+
+test('precheckMerge refuses an audit that did not judge HEAD', () => {
+  const stale = precheckMerge({
+    status: 'pass',
+    auditVerdict: 'PASS',
+    dirty: false,
+    auditedHead: 'aaa',
+    currentHead: 'bbb',
+  });
+  assert.match(stale.join(' '), /re-audit before merging/);
+  const legacy = precheckMerge({
+    status: 'pass',
+    auditVerdict: 'PASS',
+    dirty: false,
+    auditedHead: null,
+    currentHead: 'bbb',
+  });
+  assert.match(legacy.join(' '), /not bound to a commit/);
 });
 
 test('mergeTask merges a clean branch with --no-ff', async () => {
@@ -198,6 +235,62 @@ test('a base that moves during the post-rebase tests blocks the merge', async ()
   assert.equal(result.merged, false);
   assert.equal(result.baseMoved, true);
   assert.equal(sh(wt.path, 'rev-parse', 'HEAD'), branchHead);
+});
+
+test('a branch with no commits is refused instead of "already up to date"', async () => {
+  const repo = makeRepo();
+  const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
+  const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
+  await assert.rejects(
+    mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai', testCommand: 'true' }),
+    /no commits/,
+  );
+  assert.equal(sh(repo, 'rev-list', '--merges', '--count', 'HEAD'), '0');
+});
+
+test('a rename cannot hide a deletion outside the allowed paths', async () => {
+  const repo = makeRepo();
+  mkdirSync(join(repo, 'lib'), { recursive: true });
+  writeFileSync(join(repo, 'lib', 'old.ts'), 'export const x = 1;\n');
+  sh(repo, 'add', '.');
+  sh(repo, 'commit', '-qm', 'base lib');
+  const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
+  const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
+  mkdirSync(join(wt.path, 'src'), { recursive: true });
+  sh(wt.path, 'mv', 'lib/old.ts', 'src/new.ts');
+  sh(wt.path, 'commit', '-qm', 'move it');
+  // With rename detection the diff lists only src/new.ts; --no-renames also lists
+  // the deleted lib/old.ts, which is outside the whitelist.
+  await assert.rejects(
+    mergeTask(repo, {
+      worktreePath: wt.path,
+      branch: 'orch/t1',
+      base: 'dev-ai',
+      allowedPaths: ['src/**'],
+    }),
+    /outside allowed paths/,
+  );
+  assert.equal(sh(repo, 'rev-list', '--merges', '--count', 'HEAD'), '0');
+});
+
+test('an untracked file outside the allowed paths blocks the merge', async () => {
+  const repo = makeRepo();
+  const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
+  const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
+  mkdirSync(join(wt.path, 'src'), { recursive: true });
+  writeFileSync(join(wt.path, 'src', 'a.ts'), 'export {};\n');
+  sh(wt.path, 'add', '.');
+  sh(wt.path, 'commit', '-qm', 'feat');
+  writeFileSync(join(wt.path, 'notes.txt'), 'scratch\n');
+  await assert.rejects(
+    mergeTask(repo, {
+      worktreePath: wt.path,
+      branch: 'orch/t1',
+      base: 'dev-ai',
+      allowedPaths: ['src/**'],
+    }),
+    /untracked/,
+  );
 });
 
 test('the merge-side gate refuses changes outside the allowed paths', async () => {
