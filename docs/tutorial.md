@@ -169,7 +169,7 @@ chorus audit user-pagination
 6. 输出写 `.chorus/tasks/<id>/audit.md`，首行必须是 `VERDICT: PASS|BLOCK`
 7. `PASS → pass`，`BLOCK → blocked`（退出码 2），无 VERDICT → `needs-human`
 
-审计只读，不改代码、不跑测试。**测试证据以服务器写的 `test.log` 为准**，`result.md` 只当开发者的自述；两者冲突时以日志为准。审计记录同时保存被审的 commit。
+审计只读，不改代码、不跑测试。**测试证据以服务器写的 `test.log` 为准**，`result.md` 只当开发者的自述；两者冲突时以日志为准。审计记录保存**被审 diff 对应的 commit**（启动审计时写入 `audit.head`）；审计会话运行期间分支若有新提交，这次审计作废、任务转 `needs-human`。
 
 已 `pass` 的任务可以再次审计；**合并要求审计的 commit 等于当前 HEAD**。审计之后再有任何提交，合并前必须重审。
 
@@ -185,7 +185,7 @@ chorus merge user-pagination
 - 任务状态 `pass`
 - 最近一次审计 `PASS`，并且**审计记录的 commit 等于当前 HEAD**
 - 分支相对 base 至少有一个提交
-- worktree 干净（无未提交改动），也没有白名单之外的未跟踪文件
+- worktree 干净（无未提交改动）；未跟踪文件不进合并，测试产物不影响合并
 - 主检出当前在 `base` 分支
 
 合并动作：先在 worktree 里 `git rebase <base>`，**rebase 后、合并前重跑测试**（base 前进后语义冲突会被这一步拦住，失败则把分支还原到 rebase 前）；干净后回主检出 `git merge --no-ff`。测试期间 base 又前进同样拒绝合并。冲突时中止 rebase/merge，状态转 `needs-human`，**不会**自动推送任何东西。同一时刻只允许一个合并。
