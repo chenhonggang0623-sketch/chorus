@@ -5,11 +5,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Brief } from './brief.ts';
 import type { RepoConfig } from './config.ts';
 import { buildAuditPrompt, extractResult, parseVerdict } from './audit.ts';
-import { gitOrThrow } from './git.ts';
+import { git, gitOrThrow } from './git.ts';
 import { budgetVerdict } from './budget.ts';
+import { recordAudit } from './audits.ts';
 import { buildAuditArgs, buildDevArgs } from './launcher.ts';
 import { lastRunSegment, parseStreamEvent, runTestCommand, runsSummary } from './runner.ts';
-import { outOfScopePaths } from './scope.ts';
+import { outOfScopePaths, untrackedOutside } from './scope.ts';
 import {
   bumpReviewAttempts,
   bumpTestAttempts,
@@ -221,7 +222,10 @@ function spawnSession(
         // this entry; only release the slot that is still ours.
         deps.registry.detachIf(input.taskId, pid);
         try {
-          unlinkSync(pidFile);
+          // A repair or rework session writes the same pid path; removing the file
+          // blindly would leave that session untracked after a crash.
+          const current = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid?: number };
+          if (current.pid === pid) unlinkSync(pidFile);
         } catch {
           // already gone
         }
@@ -244,6 +248,8 @@ export interface DevSessionInput {
   branch: string;
   fixFailure?: string;
   reworkFindings?: string;
+  /** Free-form follow-up from `chorus resume`; continues the stored session. */
+  manualPrompt?: string;
   /** 'fresh' forces a new session; used to retry once after a missing --resume target. */
   sessionMode?: 'auto' | 'fresh';
 }
@@ -255,12 +261,29 @@ export function startDevSession(
   const task = getTask(deps.db, input.id);
   const worktree = join(deps.worktrees, input.id);
   const logPath = join(deps.taskDir, input.id, 'session.log');
-  if (task.status === 'queued' || task.status === 'needs-human' || task.status === 'blocked') {
+  if (task.status === 'merged' || task.status === 'auditing') {
+    throw new Error(`cannot start a dev session for ${input.id}: status is ${task.status}`);
+  }
+  if (task.status === 'pass') {
+    // Reopening a passed task invalidates its audit. The merge gate also binds an
+    // audit to a commit, so this is bookkeeping, not the protection itself.
+    transition(deps.db, input.id, 'needs-human');
+    transition(deps.db, input.id, 'running');
+  } else if (task.status === 'queued' || task.status === 'needs-human' || task.status === 'blocked') {
     transition(deps.db, input.id, 'running');
   }
   markStarted(deps.db, input.id);
 
-  const isRepair = Boolean(input.fixFailure || input.reworkFindings);
+  // The tasks row freezes the contract at creation; a later brief edit must not
+  // change what this task is allowed or tested with.
+  const brief: Brief = {
+    ...input.brief,
+    base: task.base,
+    allowedPaths: task.allowedPaths,
+    testCommand: task.testCommand,
+  };
+  const frozen = { ...input, brief };
+  const isRepair = Boolean(input.fixFailure || input.reworkFindings || input.manualPrompt);
   const resumeSessionId =
     isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
 
@@ -275,18 +298,19 @@ export function startDevSession(
     cwd: worktree,
     logPath,
     args: buildDevArgs({
-      brief: input.brief,
+      brief,
       task: { id: input.id, branch: input.branch },
       fixFailure: input.fixFailure,
       reworkFindings: input.reworkFindings,
+      manualPrompt: input.manualPrompt,
       resumeSessionId,
       settingsPath: deps.settingsPath,
-      testCommand: input.brief.testCommand,
+      testCommand: brief.testCommand,
       permissionMode: deps.config.permissionMode,
       model: deps.config.model,
       effort: deps.config.effort,
     }),
-    onExit: (exit) => handleDevExit(deps, input, exit, resolveDone),
+    onExit: (exit) => handleDevExit(deps, frozen, exit, resolveDone),
   });
 
   return { pid, done };
@@ -307,7 +331,13 @@ export async function handleDevExit(
   const worktree = join(deps.worktrees, input.id);
   const logPath = join(deps.taskDir, input.id, 'session.log');
   const { code: exitCode, timedOut } = exit;
-  const isRepair = Boolean(input.fixFailure || input.reworkFindings);
+  const brief: Brief = {
+    ...input.brief,
+    base: task.base,
+    allowedPaths: task.allowedPaths,
+    testCommand: task.testCommand,
+  };
+  const isRepair = Boolean(input.fixFailure || input.reworkFindings || input.manualPrompt);
   const resumeSessionId = isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
 
   const logText = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
@@ -349,11 +379,17 @@ export async function handleDevExit(
 
   // Hard gate before the expensive part: the dev session has no restore tool in
   // its whitelist, so an out-of-scope change can only be resolved by a human.
+  const allowed = [...task.allowedPaths, ...deps.config.copyToWorktree];
   const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  const outside = outOfScopePaths(changed, task.allowedPaths);
+  const outside = [
+    ...outOfScopePaths(changed, allowed),
+    ...untrackedOutside(gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'), allowed).map(
+      (path) => `${path} (untracked)`,
+    ),
+  ];
   if (outside.length > 0) {
     writeFileSync(
       join(deps.taskDir, input.id, 'audit.md'),
@@ -369,9 +405,10 @@ export async function handleDevExit(
   const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
   const test = await runTestCommand({
     cwd: worktree,
-    command: input.brief.testCommand,
+    command: brief.testCommand,
     logPath: join(deps.taskDir, input.id, 'test.log'),
     head,
+    timeoutMs: deps.config.testTimeoutMinutes * 60_000,
   });
   const afterTest = recordTestRun(deps.db, input.id, test.ok ? 'pass' : 'fail');
 
@@ -385,7 +422,7 @@ export async function handleDevExit(
       bumpTestAttempts(deps.db, input.id);
       const fix = startDevSession(deps, {
         id: input.id,
-        brief: input.brief,
+        brief,
         branch: input.branch,
         fixFailure: test.tail,
       });
@@ -418,11 +455,17 @@ export function startAuditSession(
   }
   // Defence in depth: the branch may have been touched between the pre-test gate
   // and this point. Gate again before any state change and before spending a session.
+  const allowed = [...task.allowedPaths, ...deps.config.copyToWorktree];
   const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  const outside = outOfScopePaths(changed, task.allowedPaths);
+  const outside = [
+    ...outOfScopePaths(changed, allowed),
+    ...untrackedOutside(gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'), allowed).map(
+      (path) => `${path} (untracked)`,
+    ),
+  ];
   if (outside.length > 0) {
     writeFileSync(
       join(taskDir, 'audit.md'),
@@ -474,7 +517,12 @@ export function startAuditSession(
     logPath,
     args: buildAuditArgs({
       prompt: buildAuditPrompt({
-        brief: input.brief,
+        brief: {
+          ...input.brief,
+          base: task.base,
+          allowedPaths: task.allowedPaths,
+          testCommand: task.testCommand,
+        },
         diff,
         testEvidence: segment.body,
         runsSummary: runsSummary(testLogPath),
@@ -524,9 +572,11 @@ export function handleAuditExit(
   writeFileSync(reportPath, `${text}\n`);
   const verdict = parseVerdict(raw);
   if (verdict) {
-    deps.db
-      .prepare('INSERT INTO audits (task_id, ts, verdict, report_path) VALUES (?, ?, ?, ?)')
-      .run(input.id, new Date().toISOString(), verdict, reportPath);
+    // The audit is a statement about one tree; record which commit it judged so the
+    // merge gate can refuse commits that were never audited.
+    const worktree = join(deps.worktrees, input.id);
+    const head = git(worktree, 'rev-parse', 'HEAD');
+    recordAudit(deps.db, input.id, verdict, reportPath, head.ok ? head.stdout : null);
   }
   const current = getTask(deps.db, input.id);
   const next = verdict === 'PASS' ? 'pass' : verdict === 'BLOCK' ? 'blocked' : 'needs-human';

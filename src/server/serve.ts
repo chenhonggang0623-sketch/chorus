@@ -13,15 +13,18 @@ export interface ServeOptions {
   repo: string;
   host: string;
   port: number;
+  /** Extra Host header names to accept; loopback names always work. */
+  allowedHosts?: string[];
 }
 
-export function buildDeps(repo: string): ServerDeps {
+export function buildDeps(repo: string, allowedHosts: string[] = []): ServerDeps {
   const paths: Paths = chorusPaths(repo);
   const db = openDb(paths.db);
   return {
     repo,
     paths,
     db,
+    allowedHosts,
     taskDir: paths.tasks,
     worktrees: paths.worktrees,
     registry: new SessionRegistry(),
@@ -36,14 +39,24 @@ export function serveStatePath(repo: string): string {
 }
 
 export function startServer(options: ServeOptions): { deps: ServerDeps; close: () => void } {
-  const deps = buildDeps(options.repo);
+  const deps = buildDeps(options.repo, options.allowedHosts);
   // A killed server leaves its sessions running; adopt them before serving so the
   // board never shows a task as running with nothing behind it.
   let orphans = reconcileTasks(deps);
+  let ticks = 0;
   const reaper = setInterval(() => {
-    orphans = pollOrphans(deps, orphans);
+    ticks += 1;
+    // Full pid-reuse check every 30s, plain liveness in between.
+    orphans = pollOrphans(deps, orphans, ticks % 6 === 0);
   }, 5_000);
   reaper.unref();
+
+  // A stray exception in one handler must not take the console (and its sessions)
+  // down; log it and keep serving.
+  const onUncaught = (err: unknown): void => console.error('uncaught exception:', err);
+  const onRejection = (err: unknown): void => console.error('unhandled rejection:', err);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onRejection);
   const app = createApp(deps);
   const statePath = serveStatePath(options.repo);
   const server = serve({ fetch: app.fetch, hostname: options.host, port: options.port }, (info) => {
@@ -60,6 +73,8 @@ export function startServer(options: ServeOptions): { deps: ServerDeps; close: (
   });
   const close = () => {
     clearInterval(reaper);
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onRejection);
     deps.registry.stopAll();
     removeServeState(statePath);
     server.close();

@@ -53,12 +53,15 @@ export interface RepoConfig {
   sessionTimeoutMinutes: number;
   /** Longest an audit session may run, in minutes; 0 disables the timeout. */
   auditTimeoutMinutes: number;
+  /** Longest the test command may run, per run, in minutes; 0 disables the timeout. */
+  testTimeoutMinutes: number;
 }
 
 export const DEFAULT_MAX_CONCURRENT = 3;
 export const DEFAULT_MAX_BRIEFS = 4;
 export const DEFAULT_SESSION_TIMEOUT_MINUTES = 90;
 export const DEFAULT_AUDIT_TIMEOUT_MINUTES = 30;
+export const DEFAULT_TEST_TIMEOUT_MINUTES = 30;
 
 function readEffort(value: unknown): Effort | undefined {
   return typeof value === 'string' && (EFFORTS as string[]).includes(value) ? (value as Effort) : undefined;
@@ -97,6 +100,7 @@ export const DEFAULT_CONFIG: RepoConfig = {
   copyToWorktree: ['.claude', 'CLAUDE.md', 'AGENTS.md', '.mcp.json', '.env', '.env.local'],
   sessionTimeoutMinutes: DEFAULT_SESSION_TIMEOUT_MINUTES,
   auditTimeoutMinutes: DEFAULT_AUDIT_TIMEOUT_MINUTES,
+  testTimeoutMinutes: DEFAULT_TEST_TIMEOUT_MINUTES,
 };
 
 export function findRepoRoot(cwd: string = process.cwd()): string {
@@ -174,6 +178,7 @@ export function loadRepoConfig(paths: Paths): RepoConfig {
       : [...DEFAULT_CONFIG.copyToWorktree],
     sessionTimeoutMinutes: readNonNegativeInt(raw.sessionTimeoutMinutes, DEFAULT_SESSION_TIMEOUT_MINUTES),
     auditTimeoutMinutes: readNonNegativeInt(raw.auditTimeoutMinutes, DEFAULT_AUDIT_TIMEOUT_MINUTES),
+    testTimeoutMinutes: readNonNegativeInt(raw.testTimeoutMinutes, DEFAULT_TEST_TIMEOUT_MINUTES),
   };
 }
 

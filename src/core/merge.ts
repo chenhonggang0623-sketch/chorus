@@ -1,14 +1,19 @@
 import { existsSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { git, gitOrThrow } from './git.ts';
+import { acquireLock } from './lock.ts';
 import { runTestCommand } from './runner.ts';
-import { outOfScopePaths } from './scope.ts';
+import { outOfScopePaths, untrackedOutside } from './scope.ts';
 import type { TaskStatus } from './tasks.ts';
 
 export interface PrecheckInput {
   status: TaskStatus;
   auditVerdict: 'PASS' | 'BLOCK' | null;
   dirty: boolean;
+  /** The commit the newest audit judged; null when missing or from an old record. */
+  auditedHead?: string | null;
+  /** The branch's HEAD now. */
+  currentHead?: string | null;
 }
 
 export interface MergeInput {
@@ -44,6 +49,13 @@ export function precheckMerge(input: PrecheckInput): string[] {
     errors.push(`audit verdict is ${input.auditVerdict ?? 'missing'}, expected PASS`);
   }
   if (input.dirty) errors.push('worktree has uncommitted changes');
+  if (!input.auditedHead) {
+    errors.push('the newest audit is not bound to a commit (legacy record); re-audit before merging');
+  } else if (input.auditedHead !== input.currentHead) {
+    errors.push(
+      `the newest audit was for ${input.auditedHead}, HEAD is ${input.currentHead ?? 'unknown'}; re-audit before merging`,
+    );
+  }
   return errors;
 }
 
@@ -56,15 +68,33 @@ function restoreBranch(worktreePath: string, head: string): void {
   }
 }
 
+/** One merge at a time per worktrees root; git index.lock makes concurrent merges fail. */
 export async function mergeTask(repo: string, input: MergeInput): Promise<MergeResult> {
+  let lock;
+  try {
+    lock = acquireLock(join(dirname(input.worktreePath), '.merge.lock'));
+  } catch {
+    throw new Error('another merge is already running in this repository; retry when it finishes');
+  }
+  try {
+    return await mergeUnlocked(repo, input);
+  } finally {
+    lock.release();
+  }
+}
+
+async function mergeUnlocked(repo: string, input: MergeInput): Promise<MergeResult> {
   if (gitOrThrow(input.worktreePath, 'status', '--porcelain', '--untracked-files=no') !== '') {
     throw new Error('worktree is dirty');
   }
 
-  const changed = gitOrThrow(input.worktreePath, 'diff', '--name-only', `${input.base}...HEAD`)
+  const changed = gitOrThrow(input.worktreePath, 'diff', '--name-only', '--no-renames', `${input.base}...HEAD`)
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
+  if (changed.length === 0) {
+    throw new Error('the branch has no commits relative to the base; nothing to merge');
+  }
   const artifacts = changed.filter((path) => ARTIFACTS.includes(path));
   if (artifacts.length > 0) {
     throw new Error(
@@ -76,6 +106,13 @@ export async function mergeTask(repo: string, input: MergeInput): Promise<MergeR
     const outside = outOfScopePaths(changed, input.allowedPaths);
     if (outside.length > 0) {
       throw new Error(`changes outside allowed paths: ${outside.join(', ')}`);
+    }
+    const untracked = untrackedOutside(
+      gitOrThrow(input.worktreePath, 'status', '--porcelain', '--untracked-files=all'),
+      input.allowedPaths,
+    );
+    if (untracked.length > 0) {
+      throw new Error(`untracked files outside allowed paths: ${untracked.join(', ')}`);
     }
   }
 
@@ -123,7 +160,12 @@ export async function mergeTask(repo: string, input: MergeInput): Promise<MergeR
       throw new Error(`repo is on ${current}, expected ${input.base}`);
     }
 
-    const merge = git(repo, 'merge', '--no-ff', '-m', `merge ${input.branch}`, input.branch);
+    let merge = git(repo, 'merge', '--no-ff', '-m', `merge ${input.branch}`, input.branch);
+    if (!merge.ok && /index\.lock|another git process/i.test(merge.stderr)) {
+      // The main checkout was busy for a moment, not conflicting; retry once.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      merge = git(repo, 'merge', '--no-ff', '-m', `merge ${input.branch}`, input.branch);
+    }
     if (!merge.ok) {
       git(repo, 'merge', '--abort');
       return { merged: false, conflicts: true };

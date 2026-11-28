@@ -8,7 +8,7 @@ import { chorusPaths, DEFAULT_CONFIG } from '../src/core/config.ts';
 import { openDb } from '../src/core/db.ts';
 import { formatBrief, type Brief } from '../src/core/brief.ts';
 import { SessionRegistry } from '../src/core/orchestrator.ts';
-import { createApp, listTasks, type ServerDeps } from '../src/server/app.ts';
+import { boardColumn, createApp, listTasks, type ServerDeps } from '../src/server/app.ts';
 
 const brief: Brief = {
   goal: 'Add pagination',
@@ -60,6 +60,13 @@ function setup(): ServerDeps {
     settingsPath: join(paths.root, 'agent-settings.json'),
   };
 }
+
+test('the board keeps a task with a live session under running', () => {
+  assert.equal(boardColumn('running', 'pass', 'session'), 'running');
+  assert.equal(boardColumn('running', 'pass', 'testing'), 'needAudit');
+  assert.equal(boardColumn('running', 'pass', null), 'needAudit');
+  assert.equal(boardColumn('running', 'fail', null), 'running');
+});
 
 test('listTasks shows a brief-only task as draft', () => {
   const deps = setup();
@@ -308,4 +315,69 @@ test('stop on an idle task reports that nothing was running', async () => {
   const res = await app.request('/api/tasks/t1/stop', { method: 'POST' });
   const body = (await res.json()) as { stopped: boolean };
   assert.equal(body.stopped, false);
+});
+
+test('the console rejects a foreign Host header (DNS rebinding)', async () => {
+  const deps = setup();
+  const app = createApp(deps);
+  const res = await app.request('http://evil.example/api/tasks', { headers: { host: 'evil.example' } });
+  assert.equal(res.status, 403);
+});
+
+test('the console rejects a cross-site write and the simple-request body types', async () => {
+  const deps = setup();
+  const app = createApp(deps);
+  const crossSite = await app.request('/api/tasks/t1/stop', {
+    method: 'POST',
+    headers: { origin: 'https://evil.example' },
+  });
+  assert.equal(crossSite.status, 403);
+
+  const plain = await app.request('/api/tasks/t1/brief', {
+    method: 'PUT',
+    headers: { 'content-type': 'text/plain' },
+    body: '{}',
+  });
+  assert.equal(plain.status, 415);
+
+  const sameOrigin = await app.request('/api/tasks/t1/stop', {
+    method: 'POST',
+    headers: { origin: 'http://localhost' },
+  });
+  assert.equal(sameOrigin.status, 200);
+});
+
+test('task ids that escape the tasks directory are rejected', async () => {
+  const deps = setup();
+  const app = createApp(deps);
+  for (const res of [
+    await app.request('/api/tasks/..%2F..%2Fx/log/session'),
+    await app.request('/api/tasks/..%2F..%2Fx'),
+  ]) {
+    assert.equal(res.status, 400);
+  }
+  const put = await app.request('/api/tasks/..%2F..%2Fescaped/brief', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(brief),
+  });
+  assert.equal(put.status, 400);
+});
+
+test('split refuses a file outside the repository and drafts refuse a bad task id', async () => {
+  const deps = setup();
+  const app = createApp(deps);
+  const split = await app.request('/api/split', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ file: '../../etc/hosts' }),
+  });
+  assert.equal(split.status, 400);
+
+  const draft = await app.request('/api/drafts/1', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ taskId: '../../x', brief }),
+  });
+  assert.equal(draft.status, 400);
 });

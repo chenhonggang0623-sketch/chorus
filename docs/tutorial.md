@@ -123,7 +123,7 @@ result.md：改动摘要、测试命令与输出、遗留问题。
 
 ```bash
 chorus new user-pagination --confirm
-# started user-pagination branch=orch/user-pagination pid=12345 session=4c04...
+# user-pagination: exit=0 tests=pass status=running branch=orch/user-pagination
 ```
 
 `--confirm` 把这份 brief 标记成已确认的任务书（写 `.chorus/tasks/<id>/confirmed`），与控制台的「保存为任务书」是同一个标记。不确认直接跑会拒绝：
@@ -136,9 +136,11 @@ user-pagination 的任务书还是草稿；先在页面里点「保存为任务�
 
 1. 校验 brief 八字段与路径白名单，并确认这份 brief 已确认
 2. 从 `base` 建分支 `orch/<id>` 和 worktree `.chorus/worktrees/<id>`
-3. 后台启动 `claude -p`（headless、acceptEdits、权限提示一律拒绝）
-4. 等最多 60 秒抓取 session id 写入数据库，状态转 `running`
-5. 立即返回。会话继续在后台跑
+3. 启动 `claude -p`（headless、acceptEdits、权限提示一律拒绝）
+4. 会话退出后由**这个进程**跑 brief 的 test command；失败自动起修复会话（最多 2 次）
+5. 打印会话退出码、测试结果和任务状态后返回
+
+**没有 serve 时 `chorus new` 在前台占用终端**，直到测试门禁跑完；想让多个任务在后台并行，先 `chorus serve`，此时 `chorus new / resume / audit` 会把工作通过本地 HTTP 交给服务器并立即返回。两种方式都会写 `session.pid`，服务器崩溃后重启能接管仍在跑的会话。
 
 看板：
 
@@ -160,15 +162,16 @@ chorus audit user-pagination
 `audit` 做：
 
 1. 守卫：分支上必须已有提交，否则直接拒绝（避免审空 diff）
-2. 状态 `running → auditing`
-3. 在 worktree 里以 **plan 模式（只读）** 起一个全新会话
-4. 输入：brief、`git diff <base>...HEAD`、worktree 根的 `result.md`
-5. 输出写 `.chorus/tasks/<id>/audit.md`，首行必须是 `VERDICT: PASS|BLOCK`
-6. `PASS → pass`，`BLOCK → blocked`（退出码 2），无 VERDICT → `needs-human`
+2. 守卫：`test.log` 最后一次运行的 marker 必须对应当前 HEAD，且 `test_status` 为 `pass`
+3. 状态 `running → auditing`
+4. 在 worktree 里以 **plan 模式（只读）** 起一个全新会话
+5. 输入：brief、`git diff <base>...HEAD`、`test.log` 最后一段原始输出（历次运行只给摘要）、worktree 根的 `result.md`
+6. 输出写 `.chorus/tasks/<id>/audit.md`，首行必须是 `VERDICT: PASS|BLOCK`
+7. `PASS → pass`，`BLOCK → blocked`（退出码 2），无 VERDICT → `needs-human`
 
-审计只读，不改代码、不跑测试。测试证据来自开发会话写进 `result.md` 的输出。
+审计只读，不改代码、不跑测试。**测试证据以服务器写的 `test.log` 为准**，`result.md` 只当开发者的自述；两者冲突时以日志为准。审计记录同时保存被审的 commit。
 
-已 `pass` 的任务可以再次审计（分支改动后重审）；审计结论不绑定 commit，分支改了就重跑一次。
+已 `pass` 的任务可以再次审计；**合并要求审计的 commit 等于当前 HEAD**。审计之后再有任何提交，合并前必须重审。
 
 ## 6. 合并
 
@@ -180,11 +183,12 @@ chorus merge user-pagination
 前置条件全部满足才合并：
 
 - 任务状态 `pass`
-- 最近一次审计 `PASS`
-- worktree 干净（无未提交改动）
+- 最近一次审计 `PASS`，并且**审计记录的 commit 等于当前 HEAD**
+- 分支相对 base 至少有一个提交
+- worktree 干净（无未提交改动），也没有白名单之外的未跟踪文件
 - 主检出当前在 `base` 分支
 
-合并动作：先在 worktree 里 `git rebase <base>`，干净后回主检出 `git merge --no-ff`。冲突时中止 rebase/merge，状态转 `needs-human`，**不会**自动推送任何东西。
+合并动作：先在 worktree 里 `git rebase <base>`，**rebase 后、合并前重跑测试**（base 前进后语义冲突会被这一步拦住，失败则把分支还原到 rebase 前）；干净后回主检出 `git merge --no-ff`。测试期间 base 又前进同样拒绝合并。冲突时中止 rebase/merge，状态转 `needs-human`，**不会**自动推送任何东西。同一时刻只允许一个合并。
 
 提交规则：会话只提交改动的源码与配置文件。`result.md` 是产物，留在 worktree 根目录且不提交；`merge` 会拒绝已提交 `result.md` 的分支，提示用 `git rm --cached result.md` 清理后重新审计。rebase 期间 untracked 的产物会自动挪开、结束后还原。
 
@@ -253,7 +257,7 @@ chorus resume order-export
 
 ## 9. 合并冲突怎么办
 
-`chorus merge` 报冲突时，状态是 `needs-human`。解决后不需要绕回 `pass`：直接重跑 `chorus merge` 即可（守卫仍要求最近一次审计 `PASS`）。处理顺序：
+`chorus merge` 报冲突时，状态是 `needs-human`。解决后不需要绕回 `pass`，但**如果解决过程中产生了新提交，必须重新审计**：合并要求审计记录的 commit 等于当前 HEAD。处理顺序：
 
 ```bash
 cd .chorus/worktrees/order-export
@@ -346,9 +350,9 @@ brief 少字段。goal、allowed paths、acceptance、test command、base、deli
 ## 13. 每日工作流清单
 
 1. 拆任务：每个任务一份 brief，确认 allowed paths 两两不相交
-2. `chorus new <id> --confirm` × 2-3
+2. `chorus serve` 之后 `chorus new <id> --confirm` × 2-3（没有 serve 时每个 `new` 会前台占用终端）
 3. 干活期间 `chorus status` 看状态，不要盯日志
-4. 会话结束 → `chorus audit <id>`
+4. 会话结束（测试已自动跑过）→ `chorus audit <id>`
 5. `BLOCK` → 读 `audit.md` → `chorus resume <id>` → 再审计
 6. `PASS` → `chorus merge <id>`
 7. 一轮结束 → `chorus status --report` 记录墙钟和人工介入次数
