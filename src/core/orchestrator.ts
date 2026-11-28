@@ -9,6 +9,7 @@ import { gitOrThrow } from './git.ts';
 import { budgetVerdict } from './budget.ts';
 import { buildAuditArgs, buildDevArgs } from './launcher.ts';
 import { parseStreamEvent, runTestCommand } from './runner.ts';
+import { outOfScopePaths } from './scope.ts';
 import {
   bumpReviewAttempts,
   bumpTestAttempts,
@@ -268,6 +269,24 @@ export function startDevSession(
         return;
       }
 
+      // Hard gate before the expensive part: the dev session has no restore tool in
+      // its whitelist, so an out-of-scope change can only be resolved by a human.
+      const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const outside = outOfScopePaths(changed, task.allowedPaths);
+      if (outside.length > 0) {
+        writeFileSync(
+          join(deps.taskDir, input.id, 'audit.md'),
+          `# Scope gate failed (before tests)\n\nFiles outside this task's allowed paths:\n\n${outside.map((path) => `- ${path}`).join('\n')}\n`,
+        );
+        const blocked = getTask(deps.db, input.id);
+        if (canTransition(blocked.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+        resolveDone({ taskId: input.id, kind: 'dev', exitCode });
+        return;
+      }
+
       deps.registry.setPhase(input.id, 'testing');
       const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
       const test = await runTestCommand({
@@ -323,6 +342,23 @@ export function startAuditSession(
       `tests are ${task.testStatus ?? 'not run'} for ${input.id}; a green test run is required before auditing`,
     );
   }
+  // Defence in depth: the branch may have been touched between the pre-test gate
+  // and this point. Gate again before any state change and before spending a session.
+  const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const outside = outOfScopePaths(changed, task.allowedPaths);
+  if (outside.length > 0) {
+    writeFileSync(
+      join(taskDir, 'audit.md'),
+      `# Scope gate failed (before audit)\n\nFiles outside this task's allowed paths:\n\n${outside.map((path) => `- ${path}`).join('\n')}\n`,
+    );
+    if (canTransition(task.status, 'needs-human')) transition(deps.db, input.id, 'needs-human');
+    const done = Promise.resolve<SessionOutcome>({ taskId: input.id, kind: 'audit', exitCode: null, verdict: null });
+    return { done };
+  }
+
   if (['running', 'pass', 'needs-human', 'auditing'].includes(task.status)) {
     if (task.status !== 'auditing') transition(deps.db, input.id, 'auditing');
   } else {

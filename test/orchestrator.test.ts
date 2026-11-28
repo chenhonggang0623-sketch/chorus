@@ -248,6 +248,43 @@ test('a missing resume target retries once as a fresh session', async () => {
   assert.equal(getTask(h.db, 't1').sessionId, 'sess-10');
 });
 
+function commitFile(cwd: string, name: string): void {
+  writeFileSync(join(cwd, name), 'x\n');
+  const run = (...args: string[]) => {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+  };
+  run('checkout', '-b', 'orch/t1');
+  run('add', '.');
+  run('commit', '-m', `add ${name}`);
+}
+
+test('an out-of-scope change stops before the tests run', async () => {
+  const h = harness(argsScript);
+  commitFile(join(h.worktrees, 't1'), 'README.md');
+  const { done } = startDevSession(h.deps, { id: 't1', brief, branch: 'orch/t1' });
+  await done;
+  const task = getTask(h.db, 't1');
+  assert.equal(task.status, 'needs-human');
+  assert.equal(task.testStatus, null);
+  assert.equal(existsSync(join(h.taskDir, 't1', 'test.log')), false);
+  assert.match(readFileSync(join(h.taskDir, 't1', 'audit.md'), 'utf8'), /README\.md/);
+  assert.equal(readFileSync(join(h.worktrees, 't1', 'args.log'), 'utf8').trim().split('\n').length, 1);
+});
+
+test('the audit gate refuses an out-of-scope branch without spending a session', async () => {
+  const h = harness(devScript);
+  commitFile(join(h.worktrees, 't1'), 'README.md');
+  transition(h.db, 't1', 'running');
+  recordTestRun(h.db, 't1', 'pass');
+  const { done } = startAuditSession(h.deps, { id: 't1', brief });
+  const outcome = await done;
+  assert.equal(outcome.verdict, null);
+  assert.equal(getTask(h.db, 't1').status, 'needs-human');
+  assert.equal(existsSync(join(h.taskDir, 't1', 'audit.log')), false);
+  assert.match(readFileSync(join(h.taskDir, 't1', 'audit.md'), 'utf8'), /before audit/);
+});
+
 test('a failing test after a stop does not start a repair session', async () => {
   const h = harness(devScript);
   const { done } = startDevSession(h.deps, {
