@@ -30,6 +30,7 @@ import { mergeTask, precheckMerge, type MergeResult } from './core/merge.ts';
 import { lastAudit, recordAudit } from './core/audits.ts';
 import { acquireLock } from './core/lock.ts';
 import { git, gitOrThrow } from './core/git.ts';
+import { BadInput, assertTaskId } from './core/ids.ts';
 
 const BIN = process.env.CHORUS_CLAUDE_BIN ?? 'claude';
 const SESSION_WAIT_MS = 60_000;
@@ -50,7 +51,17 @@ function taskDir(paths: Paths, id: string): string {
   return join(paths.tasks, id);
 }
 
+function assertTaskIdOrDie(id: string): void {
+  try {
+    assertTaskId(id);
+  } catch (err) {
+    if (err instanceof BadInput) die(err.message);
+    throw err;
+  }
+}
+
 function readBrief(paths: Paths, id: string) {
+  assertTaskIdOrDie(id);
   const path = join(taskDir(paths, id), 'brief.md');
   if (!existsSync(path)) die(`missing brief: ${path}`);
   const brief = parseBrief(readFileSync(path, 'utf8'));
@@ -154,6 +165,7 @@ function cmdStatus(report: boolean): void {
 
 function cmdAudit(id: string | undefined): void {
   if (!id) die('usage: chorus audit <task-id>');
+  assertTaskIdOrDie(id);
   const { paths } = setup();
   const db = openDb(paths.db);
   const task = getTask(db, id);
@@ -217,6 +229,7 @@ function cmdAudit(id: string | undefined): void {
 
 async function cmdMerge(id: string | undefined): Promise<void> {
   if (!id) die('usage: chorus merge <task-id>');
+  assertTaskIdOrDie(id);
   const { repo, paths } = setup();
   const db = openDb(paths.db);
   const task = getTask(db, id);
@@ -258,6 +271,7 @@ async function cmdMerge(id: string | undefined): Promise<void> {
 
 async function cmdResume(id: string | undefined, prompt: string): Promise<void> {
   if (!id) die('usage: chorus resume <task-id> [prompt]');
+  assertTaskIdOrDie(id);
   const { paths } = setup();
   const db = openDb(paths.db);
   const task = getTask(db, id);
@@ -334,11 +348,14 @@ async function main(): Promise<void> {
       const host = flag('host') ?? '127.0.0.1';
       const port = Number(flag('port') ?? 8787);
       if (!Number.isInteger(port) || port <= 0) die(`invalid --port: ${flag('port')}`);
-      if (host !== '127.0.0.1' && host !== 'localhost') {
-        console.warn(`warning: binding ${host}; the console has no authentication`);
+      const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+      if (!loopback && !rest.includes('--allow-remote')) {
+        die(
+          `refusing to bind ${host}: the console runs commands without authentication. Pass --allow-remote to accept the risk`,
+        );
       }
       const { startServer } = await import('./server/serve.ts');
-      startServer({ repo, host, port });
+      startServer({ repo, host, port, allowedHosts: loopback ? [] : [host] });
       break;
     }
     case 'agents': {
