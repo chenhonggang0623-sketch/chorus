@@ -23,7 +23,7 @@ import {
 } from '../core/orchestrator.ts';
 import { budgetVerdict } from '../core/budget.ts';
 import { buildSplitPrompt, parseSplit } from '../core/split.ts';
-import { createTask, getTask, type Task, type TaskStatus } from '../core/tasks.ts';
+import { canTransition, createTask, getTask, transition, type Task, type TaskStatus } from '../core/tasks.ts';
 import { createWorktree } from '../core/worktree.ts';
 
 export interface ServerDeps extends OrchestratorDeps {
@@ -542,7 +542,7 @@ export function createApp(deps: ServerDeps): Hono {
     }
   });
 
-  app.post('/api/tasks/:id/merge', (c) => {
+  app.post('/api/tasks/:id/merge', async (c) => {
     const id = c.req.param('id');
     let task: Task;
     try {
@@ -560,8 +560,30 @@ export function createApp(deps: ServerDeps): Hono {
     });
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
     try {
-      const result = mergeTask(deps.repo, { worktreePath: worktree, branch: task.branch, base: task.base });
+      const result = await mergeTask(deps.repo, {
+        worktreePath: worktree,
+        branch: task.branch,
+        base: task.base,
+        testCommand: task.testCommand,
+        testLogPath: join(taskDirOf(deps, id), 'test.log'),
+        allowedPaths: task.allowedPaths,
+      });
       if (result.conflicts) return c.json({ ok: false, errors: ['merge conflicts; resolve manually'] }, 409);
+      if (result.testFailed || result.baseMoved) {
+        if (canTransition(task.status, 'needs-human')) transition(deps.db, id, 'needs-human');
+        return c.json(
+          {
+            ok: false,
+            errors: [
+              result.baseMoved
+                ? 'base moved while the tests ran; the branch was restored — re-run the merge'
+                : 'tests failed after rebasing onto the advanced base; the branch was restored',
+            ],
+            testTail: result.testTail,
+          },
+          409,
+        );
+      }
       deps.db
         .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?')
         .run('merged', new Date().toISOString(), id);
