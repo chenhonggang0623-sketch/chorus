@@ -44,7 +44,8 @@ result.md with a short summary and the test output.
 Anything outside a.txt must change.
 BRIEF
 
-node "$CLI" new t1
+# new confirms the brief, runs the session in the foreground and runs the tests.
+node "$CLI" new t1 --confirm
 echo 'waiting for the session to finish...'
 for _ in $(seq 1 300); do
   grep -q '"type":"result"' .chorus/tasks/t1/session.log 2>/dev/null && break
