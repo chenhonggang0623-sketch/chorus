@@ -5,11 +5,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Brief } from './brief.ts';
 import type { RepoConfig } from './config.ts';
 import { buildAuditPrompt, extractResult, parseVerdict } from './audit.ts';
-import { gitOrThrow } from './git.ts';
+import { git, gitOrThrow } from './git.ts';
 import { budgetVerdict } from './budget.ts';
+import { recordAudit } from './audits.ts';
 import { buildAuditArgs, buildDevArgs } from './launcher.ts';
 import { lastRunSegment, parseStreamEvent, runTestCommand, runsSummary } from './runner.ts';
-import { outOfScopePaths } from './scope.ts';
+import { outOfScopePaths, untrackedOutside } from './scope.ts';
 import {
   bumpReviewAttempts,
   bumpTestAttempts,
@@ -255,7 +256,15 @@ export function startDevSession(
   const task = getTask(deps.db, input.id);
   const worktree = join(deps.worktrees, input.id);
   const logPath = join(deps.taskDir, input.id, 'session.log');
-  if (task.status === 'queued' || task.status === 'needs-human' || task.status === 'blocked') {
+  if (task.status === 'merged' || task.status === 'auditing') {
+    throw new Error(`cannot start a dev session for ${input.id}: status is ${task.status}`);
+  }
+  if (task.status === 'pass') {
+    // Reopening a passed task invalidates its audit. The merge gate also binds an
+    // audit to a commit, so this is bookkeeping, not the protection itself.
+    transition(deps.db, input.id, 'needs-human');
+    transition(deps.db, input.id, 'running');
+  } else if (task.status === 'queued' || task.status === 'needs-human' || task.status === 'blocked') {
     transition(deps.db, input.id, 'running');
   }
   markStarted(deps.db, input.id);
@@ -353,7 +362,13 @@ export async function handleDevExit(
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  const outside = outOfScopePaths(changed, task.allowedPaths);
+  const outside = [
+    ...outOfScopePaths(changed, task.allowedPaths),
+    ...untrackedOutside(
+      gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'),
+      task.allowedPaths,
+    ).map((path) => `${path} (untracked)`),
+  ];
   if (outside.length > 0) {
     writeFileSync(
       join(deps.taskDir, input.id, 'audit.md'),
@@ -422,7 +437,13 @@ export function startAuditSession(
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
-  const outside = outOfScopePaths(changed, task.allowedPaths);
+  const outside = [
+    ...outOfScopePaths(changed, task.allowedPaths),
+    ...untrackedOutside(
+      gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'),
+      task.allowedPaths,
+    ).map((path) => `${path} (untracked)`),
+  ];
   if (outside.length > 0) {
     writeFileSync(
       join(taskDir, 'audit.md'),
@@ -524,9 +545,11 @@ export function handleAuditExit(
   writeFileSync(reportPath, `${text}\n`);
   const verdict = parseVerdict(raw);
   if (verdict) {
-    deps.db
-      .prepare('INSERT INTO audits (task_id, ts, verdict, report_path) VALUES (?, ?, ?, ?)')
-      .run(input.id, new Date().toISOString(), verdict, reportPath);
+    // The audit is a statement about one tree; record which commit it judged so the
+    // merge gate can refuse commits that were never audited.
+    const worktree = join(deps.worktrees, input.id);
+    const head = git(worktree, 'rev-parse', 'HEAD');
+    recordAudit(deps.db, input.id, verdict, reportPath, head.ok ? head.stdout : null);
   }
   const current = getTask(deps.db, input.id);
   const next = verdict === 'PASS' ? 'pass' : verdict === 'BLOCK' ? 'blocked' : 'needs-human';

@@ -48,7 +48,7 @@ function gitRepo(path: string): void {
   run(['commit', '-m', 'base']);
 }
 
-function harness(script: string) {
+function harness(script: string, allowedPaths: string[] = ['src/**']) {
   const root = mkdtempSync(join(tmpdir(), 'chorus-orch-'));
   const db = openDb(join(root, 'state.db'));
   const taskDir = join(root, 'tasks');
@@ -56,7 +56,7 @@ function harness(script: string) {
   mkdirSync(join(taskDir, 't1'), { recursive: true });
   mkdirSync(join(worktrees, 't1'), { recursive: true });
   gitRepo(join(worktrees, 't1'));
-  createTask(db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths: ['src/**'], testCommand: 'true' });
+  createTask(db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths, testCommand: 'true' });
   const deps: OrchestratorDeps = {
     db,
     taskDir,
@@ -217,8 +217,9 @@ const argsScript = [
 ].join('\n');
 
 test('a repair session resumes the stored session id', async () => {
-  const h = harness(argsScript);
-  const { done } = startDevSession(h.deps, { id: 't1', brief: { ...brief, testCommand: 'false' }, branch: 'orch/t1' });
+  const h = harness(argsScript, ['src/**', 'args.log']);
+  const argsBrief = { ...brief, allowedPaths: ['src/**', 'args.log'], testCommand: 'false' };
+  const { done } = startDevSession(h.deps, { id: 't1', brief: argsBrief, branch: 'orch/t1' });
   await done;
   const argsPath = join(h.worktrees, 't1', 'args.log');
   for (let i = 0; i < 100; i++) {
@@ -242,8 +243,13 @@ const missingSessionScript = [
 ].join('\n');
 
 test('a missing resume target retries once as a fresh session', async () => {
-  const h = harness(missingSessionScript);
-  const onceBrief = { ...brief, testCommand: 'test -f once || { touch once; exit 1; }' };
+  const h = harness(missingSessionScript, ['src/**', 'args.log', 'once']);
+  // args.log and the marker file are untracked, so the whitelist has to admit them.
+  const onceBrief = {
+    ...brief,
+    allowedPaths: ['src/**', 'args.log', 'once'],
+    testCommand: 'test -f once || { touch once; exit 1; }',
+  };
   const { done } = startDevSession(h.deps, { id: 't1', brief: onceBrief, branch: 'orch/t1' });
   await done;
   const argsPath = join(h.worktrees, 't1', 'args.log');
@@ -346,6 +352,27 @@ test('a repair session keeps the concurrency slot it replaced', async () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.equal(h.deps.registry.isRunning('t1'), false);
+});
+
+test('reopening a passed task leaves pass behind, and a merged task cannot start', async () => {
+  const h = harness(devScript);
+  transition(h.db, 't1', 'running');
+  transition(h.db, 't1', 'auditing');
+  transition(h.db, 't1', 'pass');
+  const { done } = startDevSession(h.deps, { id: 't1', brief, branch: 'orch/t1' });
+  await done;
+  const task = getTask(h.db, 't1');
+  assert.equal(task.status, 'running');
+  const events = h.db.prepare('SELECT type FROM events WHERE task_id = ?').all('t1') as Array<{ type: string }>;
+  assert.ok(events.some((event) => event.type === 'transition:pass->needs-human'));
+
+  transition(h.db, 't1', 'auditing');
+  transition(h.db, 't1', 'pass');
+  transition(h.db, 't1', 'merged');
+  assert.throws(
+    () => startDevSession(h.deps, { id: 't1', brief, branch: 'orch/t1' }),
+    /cannot start a dev session/,
+  );
 });
 
 test('a dev session that outlives the timeout is killed and needs a human', async () => {

@@ -71,11 +71,11 @@ function commitCount(deps: ServerDeps, task: Task): number {
   return r.ok ? Number(r.stdout) : 0;
 }
 
-function latestAudit(deps: ServerDeps, id: string): { verdict: string; ts: string } | null {
+function latestAudit(deps: ServerDeps, id: string): { verdict: string; ts: string; headSha: string | null } | null {
   const row = deps.db
-    .prepare('SELECT verdict, ts FROM audits WHERE task_id = ? ORDER BY id DESC LIMIT 1')
-    .get(id) as { verdict: string; ts: string } | undefined;
-  return row ?? null;
+    .prepare('SELECT verdict, ts, head_sha FROM audits WHERE task_id = ? ORDER BY id DESC LIMIT 1')
+    .get(id) as { verdict: string; ts: string; head_sha: string | null } | undefined;
+  return row ? { verdict: row.verdict, ts: row.ts, headSha: row.head_sha ?? null } : null;
 }
 
 export type BoardColumn = 'draft' | 'running' | 'needAudit' | 'needsHuman' | 'readyToMerge' | 'merged';
@@ -568,10 +568,13 @@ export function createApp(deps: ServerDeps): Hono {
     const worktree = join(deps.worktrees, id);
     const audit = latestAudit(deps, id);
     const dirty = git(worktree, 'status', '--porcelain', '--untracked-files=no').stdout !== '';
+    const head = git(worktree, 'rev-parse', 'HEAD');
     const errors = precheckMerge({
       status: task.status,
       auditVerdict: (audit?.verdict as 'PASS' | 'BLOCK' | undefined) ?? null,
       dirty,
+      auditedHead: audit?.headSha ?? null,
+      currentHead: head.ok ? head.stdout : null,
     });
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
     try {
@@ -599,12 +602,11 @@ export function createApp(deps: ServerDeps): Hono {
           409,
         );
       }
-      deps.db
-        .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?')
-        .run('merged', new Date().toISOString(), id);
+      transition(deps.db, id, 'merged');
       return c.json({ ok: true });
     } catch (err) {
-      return c.json({ ok: false, errors: [(err as Error).message] }, 400);
+      const message = (err as Error).message;
+      return c.json({ ok: false, errors: [message] }, /another merge/.test(message) ? 409 : 400);
     }
   });
 

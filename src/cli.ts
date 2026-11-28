@@ -219,7 +219,7 @@ function cmdAudit(id: string | undefined): void {
   writeFileSync(reportPath, `${extractResult(run.stdout ?? '')}\n`);
 
   const verdict = parseVerdict(run.stdout ?? '');
-  if (verdict) recordAudit(db, id, verdict, reportPath);
+  if (verdict) recordAudit(db, id, verdict, reportPath, head);
   if (verdict === 'PASS') transition(db, id, 'pass');
   else if (verdict === 'BLOCK') transition(db, id, 'blocked');
   else transition(db, id, 'needs-human');
@@ -236,7 +236,14 @@ async function cmdMerge(id: string | undefined): Promise<void> {
   const worktree = join(paths.worktrees, id);
   const audit = lastAudit(db, id);
   const dirty = git(worktree, 'status', '--porcelain', '--untracked-files=no').stdout !== '';
-  const errors = precheckMerge({ status: task.status, auditVerdict: audit?.verdict ?? null, dirty });
+  const head = git(worktree, 'rev-parse', 'HEAD');
+  const errors = precheckMerge({
+    status: task.status,
+    auditVerdict: audit?.verdict ?? null,
+    dirty,
+    auditedHead: audit?.headSha ?? null,
+    currentHead: head.ok ? head.stdout : null,
+  });
   if (errors.length > 0) die(errors.join('\n'));
 
   let result: MergeResult;
