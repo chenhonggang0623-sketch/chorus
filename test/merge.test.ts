@@ -39,7 +39,7 @@ test('precheckMerge lists every blocker', () => {
   assert.deepEqual(precheckMerge({ status: 'needs-human', auditVerdict: 'PASS', dirty: false }), []);
 });
 
-test('mergeTask merges a clean branch with --no-ff', () => {
+test('mergeTask merges a clean branch with --no-ff', async () => {
   const repo = makeRepo();
   const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
   const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
@@ -47,25 +47,25 @@ test('mergeTask merges a clean branch with --no-ff', () => {
   sh(wt.path, 'add', '.');
   sh(wt.path, 'commit', '-qm', 'feat');
 
-  const result = mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' });
+  const result = await mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' });
 
   assert.deepEqual(result, { merged: true, conflicts: false });
   assert.match(readFileSync(join(repo, 'a.txt'), 'utf8'), /feature/);
   assert.equal(sh(repo, 'rev-list', '--merges', '--count', 'HEAD'), '1');
 });
 
-test('mergeTask refuses tracked but uncommitted changes', () => {
+test('mergeTask refuses tracked but uncommitted changes', async () => {
   const repo = makeRepo();
   const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
   const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
   writeFileSync(join(wt.path, 'a.txt'), 'base\ndirty\n');
-  assert.throws(
-    () => mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' }),
+  await assert.rejects(
+    mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' }),
     /dirty/i,
   );
 });
 
-test('mergeTask ignores an untracked result.md artifact', () => {
+test('mergeTask ignores an untracked result.md artifact', async () => {
   const repo = makeRepo();
   const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
   const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
@@ -74,12 +74,12 @@ test('mergeTask ignores an untracked result.md artifact', () => {
   sh(wt.path, 'commit', '-qm', 'feat');
   writeFileSync(join(wt.path, 'result.md'), '# result\n');
 
-  const result = mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' });
+  const result = await mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' });
 
   assert.deepEqual(result, { merged: true, conflicts: false });
 });
 
-test('mergeTask refuses a branch that committed result.md', () => {
+test('mergeTask refuses a branch that committed result.md', async () => {
   const repo = makeRepo();
   const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
   const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
@@ -87,13 +87,13 @@ test('mergeTask refuses a branch that committed result.md', () => {
   writeFileSync(join(wt.path, 'result.md'), '# result\n');
   sh(wt.path, 'add', '.');
   sh(wt.path, 'commit', '-qm', 'feat with artifact');
-  assert.throws(
-    () => mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' }),
+  await assert.rejects(
+    mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' }),
     /artifact/i,
   );
 });
 
-test('mergeTask rebases over a commit that added and then untracked result.md', () => {
+test('mergeTask rebases over a commit that added and then untracked result.md', async () => {
   const repo = makeRepo();
   const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
   const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
@@ -107,13 +107,13 @@ test('mergeTask rebases over a commit that added and then untracked result.md', 
   sh(repo, 'add', 'b.txt');
   sh(repo, 'commit', '-qm', 'advance base');
 
-  const result = mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' });
+  const result = await mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' });
 
   assert.deepEqual(result, { merged: true, conflicts: false });
   assert.equal(readFileSync(join(wt.path, 'result.md'), 'utf8'), '# result\n');
 });
 
-test('mergeTask reports conflicts and leaves base untouched', () => {
+test('mergeTask reports conflicts and leaves base untouched', async () => {
   const repo = makeRepo();
   const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
   const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
@@ -124,8 +124,99 @@ test('mergeTask reports conflicts and leaves base untouched', () => {
   sh(repo, 'add', '.');
   sh(repo, 'commit', '-qm', 'base change');
 
-  const result = mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' });
+  const result = await mergeTask(repo, { worktreePath: wt.path, branch: 'orch/t1', base: 'dev-ai' });
 
   assert.deepEqual(result, { merged: false, conflicts: true });
   assert.equal(readFileSync(join(repo, 'a.txt'), 'utf8'), 'base change\n');
+});
+
+test('tests that fail after the rebase block the merge and restore the branch', async () => {
+  const repo = makeRepo();
+  const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
+  const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
+  writeFileSync(join(wt.path, 'a.txt'), 'base\nfeature\n');
+  sh(wt.path, 'add', '.');
+  sh(wt.path, 'commit', '-qm', 'feat');
+  const branchHead = sh(wt.path, 'rev-parse', 'HEAD');
+  writeFileSync(join(repo, 'break.txt'), 'break\n');
+  sh(repo, 'add', '.');
+  sh(repo, 'commit', '-qm', 'advance base');
+  const baseHead = sh(repo, 'rev-parse', 'HEAD');
+
+  const result = await mergeTask(repo, {
+    worktreePath: wt.path,
+    branch: 'orch/t1',
+    base: 'dev-ai',
+    testCommand: 'test ! -f break.txt',
+  });
+
+  assert.equal(result.merged, false);
+  assert.equal(result.testFailed, true);
+  assert.match(result.testTail ?? '', /FAIL|test !/);
+  assert.equal(sh(repo, 'rev-parse', 'HEAD'), baseHead);
+  assert.equal(sh(wt.path, 'rev-parse', 'HEAD'), branchHead);
+  assert.match(readFileSync(join(wt.path, 'a.txt'), 'utf8'), /feature/);
+});
+
+test('tests that pass after the rebase still merge', async () => {
+  const repo = makeRepo();
+  const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
+  const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
+  writeFileSync(join(wt.path, 'a.txt'), 'base\nfeature\n');
+  sh(wt.path, 'add', '.');
+  sh(wt.path, 'commit', '-qm', 'feat');
+  writeFileSync(join(repo, 'harmless.txt'), 'ok\n');
+  sh(repo, 'add', '.');
+  sh(repo, 'commit', '-qm', 'advance base');
+
+  const result = await mergeTask(repo, {
+    worktreePath: wt.path,
+    branch: 'orch/t1',
+    base: 'dev-ai',
+    testCommand: 'test -f harmless.txt',
+  });
+
+  assert.deepEqual(result, { merged: true, conflicts: false });
+});
+
+test('a base that moves during the post-rebase tests blocks the merge', async () => {
+  const repo = makeRepo();
+  const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
+  const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
+  writeFileSync(join(wt.path, 'a.txt'), 'base\nfeature\n');
+  sh(wt.path, 'add', '.');
+  sh(wt.path, 'commit', '-qm', 'feat');
+  const branchHead = sh(wt.path, 'rev-parse', 'HEAD');
+
+  const result = await mergeTask(repo, {
+    worktreePath: wt.path,
+    branch: 'orch/t1',
+    base: 'dev-ai',
+    testCommand: `git -C ${repo} commit --allow-empty -qm 'advance during test'`,
+  });
+
+  assert.equal(result.merged, false);
+  assert.equal(result.baseMoved, true);
+  assert.equal(sh(wt.path, 'rev-parse', 'HEAD'), branchHead);
+});
+
+test('the merge-side gate refuses changes outside the allowed paths', async () => {
+  const repo = makeRepo();
+  const root = mkdtempSync(join(tmpdir(), 'orch-root-'));
+  const wt = createWorktree(repo, { taskId: 't1', branch: 'orch/t1', base: 'dev-ai', root });
+  writeFileSync(join(wt.path, 'a.txt'), 'base\nfeature\n');
+  sh(wt.path, 'add', '.');
+  sh(wt.path, 'commit', '-qm', 'feat');
+  const baseHead = sh(repo, 'rev-parse', 'HEAD');
+
+  await assert.rejects(
+    mergeTask(repo, {
+      worktreePath: wt.path,
+      branch: 'orch/t1',
+      base: 'dev-ai',
+      allowedPaths: ['lib/**'],
+    }),
+    /outside allowed paths/,
+  );
+  assert.equal(sh(repo, 'rev-parse', 'HEAD'), baseHead);
 });
