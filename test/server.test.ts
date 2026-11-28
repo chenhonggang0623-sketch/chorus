@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chorusPaths, DEFAULT_CONFIG } from '../src/core/config.ts';
 import { openDb } from '../src/core/db.ts';
 import { formatBrief, type Brief } from '../src/core/brief.ts';
 import { SessionRegistry } from '../src/core/orchestrator.ts';
+import { createTask, transition } from '../src/core/tasks.ts';
 import { boardColumn, createApp, listTasks, type ServerDeps } from '../src/server/app.ts';
 
 const brief: Brief = {
@@ -61,9 +62,9 @@ function setup(): ServerDeps {
   };
 }
 
-test('the board keeps a task with a live session under running', () => {
+test('the board keeps a task with a live session or tests under running', () => {
   assert.equal(boardColumn('running', 'pass', 'session'), 'running');
-  assert.equal(boardColumn('running', 'pass', 'testing'), 'needAudit');
+  assert.equal(boardColumn('running', 'pass', 'testing'), 'running');
   assert.equal(boardColumn('running', 'pass', null), 'needAudit');
   assert.equal(boardColumn('running', 'fail', null), 'running');
 });
@@ -380,4 +381,52 @@ test('split refuses a file outside the repository and drafts refuse a bad task i
     body: JSON.stringify({ taskId: '../../x', brief }),
   });
   assert.equal(draft.status, 400);
+});
+
+test('a stray non-slug directory does not take the board down', async () => {
+  const deps = setup();
+  mkdirSync(join(deps.paths.tasks, 'UserPagination'), { recursive: true });
+  writeFileSync(join(deps.paths.tasks, 'UserPagination', 'brief.md'), formatBrief('UserPagination', brief));
+  const app = createApp(deps);
+  const res = await app.request('/api/tasks');
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { tasks: Array<{ id: string }> };
+  assert.equal(body.tasks.some((task) => task.id === 'UserPagination'), false);
+});
+
+test('split refuses a repository symlink that points outside', async () => {
+  const deps = setup();
+  const outside = mkdtempSync(join(tmpdir(), 'chorus-outside-'));
+  writeFileSync(join(outside, 'secret.txt'), 'SECRET\n');
+  symlinkSync(join(outside, 'secret.txt'), join(deps.repo, 'leak.txt'));
+  symlinkSync(outside, join(deps.repo, 'leak-dir'));
+  const app = createApp(deps);
+  for (const file of ['leak.txt', 'leak-dir/secret.txt']) {
+    const res = await app.request('/api/split', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ file }),
+    });
+    assert.equal(res.status, 400, file);
+  }
+});
+
+test('starting a merged task reports 409 instead of 500', async () => {
+  const deps = setup();
+  mkdirSync(join(deps.paths.worktrees, 't1'), { recursive: true });
+  writeFileSync(join(deps.paths.tasks, 't1', 'confirmed'), 'ok\n');
+  createTask(deps.db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths: ['src/a/**'], testCommand: 'true' });
+  transition(deps.db, 't1', 'running');
+  transition(deps.db, 't1', 'auditing');
+  transition(deps.db, 't1', 'pass');
+  transition(deps.db, 't1', 'merged');
+  const app = createApp(deps);
+  const res = await app.request('/api/start', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: ['t1'] }),
+  });
+  assert.equal(res.status, 409);
+  const body = (await res.json()) as { errors: string[] };
+  assert.match(body.errors.join(' '), /cannot start a dev session/);
 });

@@ -192,6 +192,33 @@ export function touchActivity(db: DatabaseSync, id: string): void {
   db.prepare('UPDATE tasks SET last_activity_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
 }
 
+/**
+ * Explicitly reopen a passed task for more work: pass -> needs-human -> running,
+ * in one transaction so a failure cannot leave the task half-reopened.
+ */
+export function reopenTask(db: DatabaseSync, id: string): Task {
+  const current = getTask(db, id);
+  if (current.status !== 'pass') {
+    throw new Error(`cannot reopen a task in status ${current.status}`);
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const next of ['needs-human', 'running'] as TaskStatus[]) {
+      const from = getTask(db, id).status;
+      const info = db
+        .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?')
+        .run(next, new Date().toISOString(), id, from);
+      if (info.changes === 0) throw new Error(`concurrent status change for ${id}; retry`);
+      appendEvent(db, id, `transition:${from}->${next}`);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return getTask(db, id);
+}
+
 export function transition(db: DatabaseSync, id: string, next: TaskStatus): Task {
   const current = getTask(db, id);
   if (!canTransition(current.status, next)) {

@@ -61,16 +61,29 @@ function liveServe(paths: Paths): LiveServe | null {
   return { port: state.port, host: state.host };
 }
 
-async function callServe(endpoint: LiveServe, method: string, path: string, body?: unknown): Promise<void> {
+interface ServePayload {
+  ok?: boolean;
+  errors?: string[];
+  status?: string;
+  audit?: { verdict?: string } | null;
+}
+
+async function callServe(
+  endpoint: LiveServe,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<ServePayload> {
   const res = await fetch(`http://127.0.0.1:${endpoint.port}${path}`, {
     method,
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const payload = (await res.json().catch(() => ({}))) as { ok?: boolean; errors?: string[] };
+  const payload = (await res.json().catch(() => ({}))) as ServePayload;
   if (!res.ok || payload.ok === false) {
     die((payload.errors ?? [`${method} ${path} failed with ${res.status}`]).join('\n'));
   }
+  return payload;
 }
 
 function cliDeps(paths: Paths, db = openDb(paths.db)): OrchestratorDeps {
@@ -209,7 +222,24 @@ async function cmdAudit(id: string | undefined): Promise<void> {
   const serve = liveServe(paths);
   if (serve) {
     await callServe(serve, 'POST', `/api/tasks/${id}/audit`);
-    console.log(`audit started for ${id} through chorus serve; the verdict appears in the console`);
+    // The HTTP call returns when the session starts; wait for its verdict so the
+    // CLI contract (exit code and printed verdict) holds in both modes.
+    const limitMinutes = loadRepoConfig(paths).auditTimeoutMinutes;
+    const deadline = Date.now() + (limitMinutes > 0 ? limitMinutes + 2 : 60) * 60_000;
+    let verdict: string | null = null;
+    let settled = false;
+    while (Date.now() < deadline) {
+      const detail = await callServe(serve, 'GET', `/api/tasks/${id}`);
+      if (detail.status !== 'auditing') {
+        verdict = detail.audit?.verdict ?? null;
+        settled = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    if (!settled) die(`audit of ${id} did not finish within ${limitMinutes + 2} minutes`);
+    console.log(`audit ${id}: ${verdict ?? 'NO VERDICT -> needs-human'} (via chorus serve)`);
+    if (verdict !== 'PASS') process.exitCode = 2;
     return;
   }
   const db = openDb(paths.db);
@@ -402,7 +432,11 @@ async function main(): Promise<void> {
         );
       }
       const { startServer } = await import('./server/serve.ts');
-      startServer({ repo, host, port, allowedHosts: loopback ? [] : [host] });
+      try {
+        startServer({ repo, host, port, allowedHosts: loopback ? [] : [host] });
+      } catch (err) {
+        die((err as Error).message);
+      }
       break;
     }
     case 'agents': {
