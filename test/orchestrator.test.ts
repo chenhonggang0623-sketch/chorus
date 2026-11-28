@@ -100,36 +100,17 @@ test('a dev session that dies without a result needs a human', async () => {
   assert.equal(getTask(h.db, 't1').status, 'needs-human');
 });
 
-test('a failing test run starts a repair session and counts the attempt', async () => {
+test('the done promise covers the whole repair chain', async () => {
   const h = harness(devScript, undefined, 'exit 1');
   const failingBrief = { ...brief, testCommand: 'exit 1' };
   const { done } = startDevSession(h.deps, { id: 't1', brief: failingBrief, branch: 'orch/t1' });
   await done;
+  // done resolves only after the repairs ran and the attempt cap was reached
   const task = getTask(h.db, 't1');
   assert.equal(task.testStatus, 'fail');
-  assert.equal(task.testAttempts, 1);
-  assert.equal(task.status, 'running');
-  assert.equal(existsSync(join(h.taskDir, 't1', 'test.log')), true);
-  // the repair session is still running against the fake bin, which exits at once
-  await new Promise((resolve) => setTimeout(resolve, 300));
-});
-
-test('a failing test run gives up after the attempt cap', async () => {
-  const h = harness(devScript, undefined, 'exit 1');
-  const failingBrief = { ...brief, testCommand: 'exit 1' };
-  const first = startDevSession(h.deps, { id: 't1', brief: failingBrief, branch: 'orch/t1' });
-  await first.done;
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  const second = startDevSession(h.deps, { id: 't1', brief: failingBrief, branch: 'orch/t1' });
-  await second.done;
-  attemptLoop: for (let i = 0; i < 40; i++) {
-    const task = getTask(h.db, 't1');
-    if (task.status === 'needs-human') break attemptLoop;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  const task = getTask(h.db, 't1');
   assert.equal(task.testAttempts, 2);
   assert.equal(task.status, 'needs-human');
+  assert.equal(existsSync(join(h.taskDir, 't1', 'test.log')), true);
 });
 
 test('an audit is refused while the tests are not green', () => {
@@ -312,6 +293,28 @@ test('the audit prompt gets the server evidence and the self-report', async () =
   assert.match(prompt, /If they conflict, trust test\.log\./);
 });
 
+test('an audit whose branch moves mid-session records no verdict', async () => {
+  const h = harness(
+    [
+      `echo '{"type":"system","session_id":"sess-audit"}'`,
+      `echo move >> a.txt`,
+      `git add a.txt`,
+      `git commit -qm 'move during audit'`,
+      `echo '{"type":"result","result":"VERDICT: PASS"}'`,
+    ].join('\n'),
+  );
+  transition(h.db, 't1', 'running');
+  recordTestRun(h.db, 't1', 'pass');
+  seedTestLog(h);
+  const { done } = startAuditSession(h.deps, { id: 't1', brief });
+  const outcome = await done;
+  assert.equal(outcome.verdict, null);
+  assert.equal(getTask(h.db, 't1').status, 'needs-human');
+  const audits = h.db.prepare('SELECT COUNT(*) AS n FROM audits').get() as { n: number };
+  assert.equal(audits.n, 0);
+  assert.match(readFileSync(join(h.taskDir, 't1', 'audit.md'), 'utf8'), /Audit invalidated/);
+});
+
 test('an out-of-scope change stops before the tests run', async () => {
   const h = harness(argsScript);
   commitFile(join(h.worktrees, 't1'), 'README.md');
@@ -347,12 +350,17 @@ test('a repair session keeps the concurrency slot it replaced', async () => {
     'false',
   );
   const { done } = startDevSession(h.deps, { id: 't1', brief: { ...brief, testCommand: 'false' }, branch: 'orch/t1' });
-  await done;
-  // the first session has exited but its repair is attached under the same id
-  assert.equal(h.deps.registry.isRunning('t1'), true);
-  for (let i = 0; i < 100 && h.deps.registry.isRunning('t1'); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  // while the repair chain runs, some session must be attached under this id
+  let sawRepairSlot = false;
+  for (let i = 0; i < 200; i++) {
+    if (getTask(h.db, 't1').testAttempts >= 1 && h.deps.registry.isRunning('t1')) {
+      sawRepairSlot = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
+  assert.equal(sawRepairSlot, true);
+  await done;
   assert.equal(h.deps.registry.isRunning('t1'), false);
 });
 
@@ -386,15 +394,21 @@ test('a repair session keeps its own session.pid', async () => {
     'false',
   );
   const { done } = startDevSession(h.deps, { id: 't1', brief: { ...brief, testCommand: 'false' }, branch: 'orch/t1' });
-  await done;
   const pidPath = join(h.taskDir, 't1', 'session.pid');
-  const live = h.deps.registry.list().find((session) => session.taskId === 't1');
-  assert.ok(live, 'the repair session is registered');
-  const written = JSON.parse(readFileSync(pidPath, 'utf8')) as { pid: number };
-  assert.equal(written.pid, live.pid);
-  for (let i = 0; i < 100 && h.deps.registry.isRunning('t1'); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  let matched = false;
+  for (let i = 0; i < 300; i++) {
+    const live = h.deps.registry.list().find((session) => session.taskId === 't1');
+    if (live && getTask(h.db, 't1').testAttempts >= 1 && existsSync(pidPath)) {
+      const written = JSON.parse(readFileSync(pidPath, 'utf8')) as { pid: number };
+      if (written.pid === live.pid) {
+        matched = true;
+        break;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
+  assert.equal(matched, true, 'the repair session owns the pid file');
+  await done;
 });
 
 test('a dev session that outlives the timeout is killed and needs a human', async () => {
