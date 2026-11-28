@@ -84,6 +84,10 @@ test('a dev session moves queued to running and records cost and duration', asyn
   assert.equal(task.sessionId, 'sess-9');
   assert.equal(task.costUsd, 0.42);
   assert.equal(task.durationMs, 1234);
+  // the registry entry is released only after the whole pipeline finishes
+  for (let i = 0; i < 50 && h.deps.registry.isRunning('t1'); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   assert.equal(h.deps.registry.isRunning('t1'), false);
   assert.match(readFileSync(join(h.taskDir, 't1', 'session.log'), 'utf8'), /"type":"result"/);
 });
@@ -164,4 +168,47 @@ test('stopping a session needs a human and leaves no registry entry', async () =
   assert.equal(h.deps.registry.isRunning('t1'), true);
   assert.equal(stopSession(h.deps, 't1'), true);
   assert.equal(getTask(h.db, 't1').status, 'needs-human');
+});
+
+async function waitForPhase(h: ReturnType<typeof harness>, phase: string, timeoutMs = 3000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const session = h.deps.registry.list().find((entry) => entry.taskId === 't1');
+    if (session?.phase === phase) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
+
+test('the concurrency slot stays busy while the tests run', async () => {
+  const h = harness(devScript);
+  const { done } = startDevSession(h.deps, {
+    id: 't1',
+    brief: { ...brief, testCommand: 'sleep 1' },
+    branch: 'orch/t1',
+  });
+  assert.equal(await waitForPhase(h, 'testing'), true);
+  assert.equal(h.deps.registry.isRunning('t1'), true);
+  await done;
+  assert.equal(await waitForPhase(h, 'gone', 100), false);
+  for (let i = 0; i < 50 && h.deps.registry.isRunning('t1'); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(h.deps.registry.isRunning('t1'), false);
+});
+
+test('a failing test after a stop does not start a repair session', async () => {
+  const h = harness(devScript);
+  const { done } = startDevSession(h.deps, {
+    id: 't1',
+    brief: { ...brief, testCommand: 'sleep 0.4; exit 1' },
+    branch: 'orch/t1',
+  });
+  assert.equal(await waitForPhase(h, 'testing'), true);
+  assert.equal(stopSession(h.deps, 't1'), true);
+  await done;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const task = getTask(h.db, 't1');
+  assert.equal(task.status, 'needs-human');
+  assert.equal(task.testAttempts, 0);
 });

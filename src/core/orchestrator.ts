@@ -23,10 +23,17 @@ import {
 
 export type SessionKind = 'dev' | 'audit';
 
+/** 'testing' means the child exited but the test command is still running for this task. */
+export type SessionPhase = 'session' | 'testing';
+
 interface RunningSession {
-  child: ChildProcess;
+  pid: number;
+  /** Null for a session adopted from a previous server process: there is no handle to wait on. */
+  child: ChildProcess | null;
   kind: SessionKind;
+  phase: SessionPhase;
   startedAt: string;
+  timer?: NodeJS.Timeout;
 }
 
 /** In-memory table of child sessions the server is watching; nothing here survives a restart. */
@@ -37,30 +44,58 @@ export class SessionRegistry {
     return this.running.has(id);
   }
 
-  attach(id: string, child: ChildProcess, kind: SessionKind): void {
-    this.running.set(id, { child, kind, startedAt: new Date().toISOString() });
+  attach(id: string, child: ChildProcess, kind: SessionKind, timer?: NodeJS.Timeout): void {
+    this.running.set(id, {
+      pid: child.pid ?? 0,
+      child,
+      kind,
+      phase: 'session',
+      startedAt: new Date().toISOString(),
+      timer,
+    });
+  }
+
+  /** Register a session that a previous server process started and this one took over. */
+  adopt(id: string, pid: number, kind: SessionKind, startedAt: string): void {
+    this.running.set(id, { pid, child: null, kind, phase: 'session', startedAt });
+  }
+
+  setPhase(id: string, phase: SessionPhase): void {
+    const session = this.running.get(id);
+    if (session) session.phase = phase;
   }
 
   detach(id: string): void {
+    const session = this.running.get(id);
+    if (session?.timer) clearTimeout(session.timer);
     this.running.delete(id);
   }
 
   stop(id: string): boolean {
     const session = this.running.get(id);
     if (!session) return false;
-    session.child.kill('SIGTERM');
+    if (session.timer) clearTimeout(session.timer);
+    if (session.child) session.child.kill('SIGTERM');
+    else if (session.pid > 0) {
+      try {
+        process.kill(session.pid, 'SIGTERM');
+      } catch {
+        // already gone
+      }
+    }
     return true;
   }
 
   stopAll(): void {
-    for (const session of this.running.values()) session.child.kill('SIGTERM');
+    for (const id of [...this.running.keys()]) this.stop(id);
   }
 
-  list(): Array<{ taskId: string; pid: number; kind: SessionKind; startedAt: string }> {
+  list(): Array<{ taskId: string; pid: number; kind: SessionKind; phase: SessionPhase; startedAt: string }> {
     return [...this.running.entries()].map(([taskId, session]) => ({
       taskId,
-      pid: session.child.pid ?? 0,
+      pid: session.pid,
       kind: session.kind,
+      phase: session.phase,
       startedAt: session.startedAt,
     }));
   }
@@ -76,6 +111,11 @@ export interface OrchestratorDeps {
   settingsPath: string;
   /** Cost of every task started by this process; the budget gate reads it. */
   runCostUsd?: number;
+}
+
+export interface SessionExit {
+  code: number | null;
+  timedOut: boolean;
 }
 
 export interface SessionOutcome {
@@ -106,21 +146,38 @@ function lastSessionId(logPath: string): string | null {
 
 function spawnSession(
   deps: OrchestratorDeps,
-  input: { taskId: string; kind: SessionKind; cwd: string; logPath: string; args: string[]; onExit: (exitCode: number | null) => void },
+  input: {
+    taskId: string;
+    kind: SessionKind;
+    cwd: string;
+    logPath: string;
+    args: string[];
+    onExit: (exit: SessionExit) => void | Promise<void>;
+  },
 ): number {
   const fd = openSync(input.logPath, 'a');
   const child = spawn(deps.bin, input.args, { cwd: input.cwd, stdio: ['ignore', fd, fd] });
   closeSync(fd);
   deps.registry.attach(input.taskId, child, input.kind);
   let settled = false;
-  const finish = (code: number | null) => {
+  const finish = (exit: SessionExit) => {
     if (settled) return;
     settled = true;
-    deps.registry.detach(input.taskId);
-    input.onExit(code);
+    // The registry entry is released only after the whole pipeline (tests included)
+    // finishes, so a second session cannot be started for this task in the meantime.
+    Promise.resolve(input.onExit(exit))
+      .catch(async () => {
+        try {
+          const current = getTask(deps.db, input.taskId);
+          if (canTransition(current.status, 'needs-human')) transition(deps.db, input.taskId, 'needs-human');
+        } catch {
+          // task row may be gone (tests); nothing to record
+        }
+      })
+      .finally(() => deps.registry.detach(input.taskId));
   };
-  child.on('error', () => finish(null));
-  child.on('close', (code) => finish(code));
+  child.on('error', () => finish({ code: null, timedOut: false }));
+  child.on('close', (code) => finish({ code, timedOut: false }));
   return child.pid ?? 0;
 }
 
@@ -165,7 +222,7 @@ export function startDevSession(
       model: deps.config.model,
       effort: deps.config.effort,
     }),
-    onExit: (exitCode) => {
+    onExit: async ({ code: exitCode }) => {
       const result = lastResultEvent(logPath);
       const sessionId = lastSessionId(logPath);
       if (sessionId) setSessionId(deps.db, input.id, sessionId);
@@ -182,10 +239,13 @@ export function startDevSession(
         return;
       }
 
-      const test = runTestCommand({
+      deps.registry.setPhase(input.id, 'testing');
+      const head = gitOrThrow(worktree, 'rev-parse', 'HEAD');
+      const test = await runTestCommand({
         cwd: worktree,
         command: input.brief.testCommand,
         logPath: join(deps.taskDir, input.id, 'test.log'),
+        head,
       });
       const afterTest = recordTestRun(deps.db, input.id, test.ok ? 'pass' : 'fail');
 
@@ -194,7 +254,8 @@ export function startDevSession(
           taskCostUsd: afterTest.costUsd ?? 0,
           runCostUsd: deps.runCostUsd ?? 0,
         });
-        if (afterTest.testAttempts < MAX_FIX_ATTEMPTS && !budget.paused) {
+        // A human may have stopped the task while the tests ran; never resurrect it.
+        if (afterTest.status === 'running' && afterTest.testAttempts < MAX_FIX_ATTEMPTS && !budget.paused) {
           bumpTestAttempts(deps.db, input.id);
           const fix = startDevSession(deps, {
             id: input.id,
@@ -203,7 +264,7 @@ export function startDevSession(
             fixFailure: test.tail,
           });
           fix.done.catch(() => undefined);
-        } else if (canTransition(afterTest.status, 'needs-human')) {
+        } else if (afterTest.status === 'running' && canTransition(afterTest.status, 'needs-human')) {
           transition(deps.db, input.id, 'needs-human');
         }
       }

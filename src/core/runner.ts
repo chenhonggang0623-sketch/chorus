@@ -1,5 +1,5 @@
-import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { closeSync, existsSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 
 export interface StreamEvent {
   type: string;
@@ -45,29 +45,70 @@ export function spawnDetached(input: {
   return child.pid ?? 0;
 }
 
-/** Run the brief's test command in the worktree; returns whether it exited clean. */
+export interface TestRunResult {
+  ok: boolean;
+  exitCode: number | null;
+  timedOut: boolean;
+  tail: string;
+}
+
+/** Prefix of every run marker the server appends to a test log. */
+export const RUN_MARKER_PREFIX = '===== RUN ';
+
+/** Run the brief's test command in the worktree; resolves, never rejects. */
 export function runTestCommand(input: {
   cwd: string;
   command: string;
   logPath: string;
+  /** HEAD sha at the moment the run starts; audited for freshness later. */
+  head?: string;
   timeoutMs?: number;
-}): { ok: boolean; exitCode: number | null; tail: string } {
+  tailLines?: number;
+}): Promise<TestRunResult> {
+  const start = existsSync(input.logPath) ? statSync(input.logPath).size : 0;
+  const timeoutMs = input.timeoutMs ?? 30 * 60 * 1000;
   const fd = openSync(input.logPath, 'a');
-  writeFileSync(fd, `\n===== ${new Date().toISOString()} ${input.command}\n`);
-  const child = spawnSync('sh', ['-c', input.command], {
-    cwd: input.cwd,
-    stdio: ['ignore', fd, fd],
-    timeout: input.timeoutMs ?? 30 * 60 * 1000,
-    encoding: 'utf8',
+  writeFileSync(fd, `\n${RUN_MARKER_PREFIX}${new Date().toISOString()} head=${input.head ?? 'none'} ${input.command}\n`);
+
+  return new Promise<TestRunResult>((resolve) => {
+    let timedOut = false;
+    const child = spawn('sh', ['-c', input.command], {
+      cwd: input.cwd,
+      stdio: ['ignore', fd, fd],
+    });
+    closeSync(fd); // the child holds its own descriptor now
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      const hard = setTimeout(() => child.kill('SIGKILL'), 5000);
+      hard.unref();
+    }, timeoutMs);
+
+    let settled = false;
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut) {
+        const marker = openSync(input.logPath, 'a');
+        writeFileSync(marker, `# TIMEOUT after ${timeoutMs}ms\n`);
+        closeSync(marker);
+      }
+      const buf = readFileSync(input.logPath);
+      const segment = buf.subarray(Math.min(start, buf.length)).toString('utf8');
+      const lines = segment.trimEnd().split('\n');
+      resolve({
+        ok: !timedOut && code === 0,
+        exitCode: code,
+        timedOut,
+        tail: lines.slice(-(input.tailLines ?? 80)).join('\n'),
+      });
+    };
+
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code));
   });
-  closeSync(fd);
-  const output = existsSync(input.logPath) ? readFileSync(input.logPath, 'utf8') : '';
-  const lines = output.trimEnd().split('\n');
-  return {
-    ok: child.status === 0,
-    exitCode: child.status,
-    tail: lines.slice(-80).join('\n'),
-  };
 }
 
 export async function waitForSessionId(logPath: string, timeoutMs: number): Promise<string | null> {
