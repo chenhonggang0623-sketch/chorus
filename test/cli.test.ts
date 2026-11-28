@@ -50,9 +50,11 @@ case "$*" in
     ;;
   *"--resume"*)
     echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
+    echo '{"type":"result","subtype":"success","session_id":"sess-1","result":"done","total_cost_usd":0.01}'
     ;;
   *)
     echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
+    echo '{"type":"result","subtype":"success","session_id":"sess-1","result":"done","total_cost_usd":0.01}'
     ;;
 esac
 `,
@@ -118,13 +120,16 @@ test('new launches a session and records it', () => {
     process.execPath,
     [
       '-e',
-      `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(${JSON.stringify(db)});const row=db.prepare('SELECT status, session_id FROM tasks WHERE id=?').get('t1');console.log(JSON.stringify(row));`,
+      `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(${JSON.stringify(db)});const row=db.prepare('SELECT status, session_id, test_status FROM tasks WHERE id=?').get('t1');console.log(JSON.stringify(row));`,
     ],
     { encoding: 'utf8' },
   );
   const row = JSON.parse(q.stdout.trim());
   assert.equal(row.status, 'running');
   assert.equal(row.session_id, 'sess-1');
+  // the CLI owned the session: it ran the test command before returning
+  assert.equal(row.test_status, 'pass');
+  assert.equal(existsSync(join(repo, '.chorus', 'tasks', 't1', 'test.log')), true);
   assert.equal(existsSync(join(repo, '.chorus', 'worktrees', 't1', 'a.txt')), true);
   assert.equal(existsSync(join(repo, '.chorus', 'tasks', 't1', 'confirmed')), true, '--confirm writes the marker');
 });

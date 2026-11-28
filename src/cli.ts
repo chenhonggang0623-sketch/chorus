@@ -14,26 +14,24 @@ import {
   type Paths,
 } from './core/config.ts';
 import { openDb } from './core/db.ts';
-import { createTask, getTask, setSessionId, transition } from './core/tasks.ts';
+import { createTask, getTask, transition } from './core/tasks.ts';
 import { parseBrief, validateBrief } from './core/brief.ts';
 import { hasConfirmMarker, setConfirmMarker } from './core/confirm.ts';
 import { createWorktree } from './core/worktree.ts';
 import {
-  buildAgentArgs,
-  buildAgentPrompt,
   buildAuditArgs,
-  buildResumeArgs,
 } from './core/launcher.ts';
-import { lastRunSegment, runsSummary, spawnDetached, waitForSessionId } from './core/runner.ts';
+import { lastRunSegment, runsSummary } from './core/runner.ts';
 import { buildAuditPrompt, extractResult, parseVerdict } from './core/audit.ts';
 import { mergeTask, precheckMerge, type MergeResult } from './core/merge.ts';
 import { lastAudit, recordAudit } from './core/audits.ts';
 import { acquireLock } from './core/lock.ts';
 import { git, gitOrThrow } from './core/git.ts';
 import { BadInput, assertTaskId } from './core/ids.ts';
+import { SessionRegistry, startDevSession, type OrchestratorDeps } from './core/orchestrator.ts';
+import { isAlive, readServeState } from './server/pidfile.ts';
 
 const BIN = process.env.CHORUS_CLAUDE_BIN ?? 'claude';
-const SESSION_WAIT_MS = 60_000;
 
 function die(message: string): never {
   console.error(message);
@@ -49,6 +47,42 @@ function setup(): { repo: string; paths: Paths } {
 
 function taskDir(paths: Paths, id: string): string {
   return join(paths.tasks, id);
+}
+
+interface LiveServe {
+  port: number;
+  host: string;
+}
+
+/** A serve process that owns sessions for this repository, if one is running. */
+function liveServe(paths: Paths): LiveServe | null {
+  const state = readServeState(join(paths.root, 'serve.json'));
+  if (!state || !isAlive(state.pid)) return null;
+  return { port: state.port, host: state.host };
+}
+
+async function callServe(endpoint: LiveServe, method: string, path: string, body?: unknown): Promise<void> {
+  const res = await fetch(`http://127.0.0.1:${endpoint.port}${path}`, {
+    method,
+    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const payload = (await res.json().catch(() => ({}))) as { ok?: boolean; errors?: string[] };
+  if (!res.ok || payload.ok === false) {
+    die((payload.errors ?? [`${method} ${path} failed with ${res.status}`]).join('\n'));
+  }
+}
+
+function cliDeps(paths: Paths, db = openDb(paths.db)): OrchestratorDeps {
+  return {
+    db,
+    taskDir: paths.tasks,
+    worktrees: paths.worktrees,
+    registry: new SessionRegistry(),
+    bin: BIN,
+    config: loadRepoConfig(paths),
+    settingsPath: paths.settings,
+  };
 }
 
 function assertTaskIdOrDie(id: string): void {
@@ -80,7 +114,21 @@ async function cmdNew(id: string | undefined, flags: string[] = []): Promise<voi
       `${id} 的任务书还是草稿；先在页面里点「保存为任务书」，或者确认无误后运行 chorus new ${id} --confirm`,
     );
   }
+  const serve = liveServe(paths);
+  if (serve) {
+    await callServe(serve, 'POST', '/api/start', { ids: [id] });
+    console.log(`started ${id} through chorus serve on port ${serve.port}`);
+    return;
+  }
+
   const db = openDb(paths.db);
+  try {
+    const existing = getTask(db, id);
+    die(`task ${id} already exists (status ${existing.status}); use chorus resume ${id} instead`);
+  } catch (err) {
+    if (!(err instanceof Error) || !/task not found/.test(err.message)) throw err;
+  }
+
   const dir = taskDir(paths, id);
   const lock = acquireLock(join(dir, 'task.lock'));
   try {
@@ -100,25 +148,16 @@ async function cmdNew(id: string | undefined, flags: string[] = []): Promise<voi
     });
     const config = loadRepoConfig(paths);
     copyRepoFiles(repo, worktree.path, config.copyToWorktree);
-    const logPath = join(dir, 'session.log');
-    const pid = spawnDetached({
-      bin: BIN,
-      args: buildAgentArgs({
-        prompt: buildAgentPrompt(brief, { id, branch }),
-        settingsPath: paths.settings,
-        outputFormat: 'stream-json',
-        testCommand: brief.testCommand,
-        permissionMode: config.permissionMode,
-        model: config.model,
-        effort: config.effort,
-      }),
-      cwd: worktree.path,
-      logPath,
-    });
-    const sessionId = await waitForSessionId(logPath, SESSION_WAIT_MS);
-    if (sessionId) setSessionId(db, id, sessionId);
-    transition(db, id, 'running');
-    console.log(`started ${id} branch=${branch} pid=${pid} session=${sessionId ?? 'pending'}`);
+
+    // No server is running, so this process owns the session: it stays in the
+    // foreground, waits for the child, then runs the tests and the repair loop.
+    const session = startDevSession(cliDeps(paths, db), { id, brief, branch });
+    const outcome = await session.done;
+    const after = getTask(db, id);
+    console.log(
+      `${id}: exit=${outcome.exitCode ?? 'signal'} tests=${after.testStatus ?? 'not run'} status=${after.status} branch=${branch}`,
+    );
+    if (after.status === 'needs-human' || after.status === 'blocked') process.exitCode = 1;
   } finally {
     lock.release();
   }
@@ -163,10 +202,16 @@ function cmdStatus(report: boolean): void {
   }
 }
 
-function cmdAudit(id: string | undefined): void {
+async function cmdAudit(id: string | undefined): Promise<void> {
   if (!id) die('usage: chorus audit <task-id>');
   assertTaskIdOrDie(id);
   const { paths } = setup();
+  const serve = liveServe(paths);
+  if (serve) {
+    await callServe(serve, 'POST', `/api/tasks/${id}/audit`);
+    console.log(`audit started for ${id} through chorus serve; the verdict appears in the console`);
+    return;
+  }
   const db = openDb(paths.db);
   const task = getTask(db, id);
   const worktree = join(paths.worktrees, id);
@@ -254,7 +299,7 @@ async function cmdMerge(id: string | undefined): Promise<void> {
       base: task.base,
       testCommand: task.testCommand,
       testLogPath: join(taskDir(paths, id), 'test.log'),
-      allowedPaths: task.allowedPaths,
+      allowedPaths: [...task.allowedPaths, ...loadRepoConfig(paths).copyToWorktree],
     });
   } catch (err) {
     die((err as Error).message);
@@ -282,30 +327,24 @@ async function cmdResume(id: string | undefined, prompt: string): Promise<void> 
   const { paths } = setup();
   const db = openDb(paths.db);
   const task = getTask(db, id);
-  const worktree = join(paths.worktrees, id);
-  if (!task.sessionId) die(`task ${id} has no session id to resume`);
-  if (task.status === 'blocked' || task.status === 'needs-human') transition(db, id, 'running');
-  const logPath = join(taskDir(paths, id), 'session.log');
-  const config = loadRepoConfig(paths);
-  const pid = spawnDetached({
-    bin: BIN,
-    args: buildResumeArgs({
-      sessionId: task.sessionId,
-      prompt:
-        prompt ||
-        'Continue the task: fix the blockers listed in audit.md, re-run the tests, and update result.md.',
-      settingsPath: paths.settings,
-      outputFormat: 'stream-json',
-      testCommand: task.testCommand,
-      permissionMode: config.permissionMode,
-      model: config.model,
-      effort: config.effort,
-    }),
-    cwd: worktree,
-    logPath,
-  });
-  const sessionId = await waitForSessionId(logPath, SESSION_WAIT_MS);
-  console.log(`resumed ${id} pid=${pid} session=${sessionId ?? task.sessionId}`);
+  const text =
+    prompt || 'Continue the task: fix the blockers listed in audit.md, re-run the tests, and update result.md.';
+
+  const serve = liveServe(paths);
+  if (serve) {
+    await callServe(serve, 'POST', '/api/resume', { id, prompt: text });
+    console.log(`resumed ${id} through chorus serve on port ${serve.port}`);
+    return;
+  }
+
+  const brief = readBrief(paths, id);
+  const session = startDevSession(cliDeps(paths, db), { id, brief, branch: task.branch, manualPrompt: text });
+  const outcome = await session.done;
+  const after = getTask(db, id);
+  console.log(
+    `resumed ${id}: exit=${outcome.exitCode ?? 'signal'} tests=${after.testStatus ?? 'not run'} status=${after.status}`,
+  );
+  if (after.status === 'needs-human' || after.status === 'blocked') process.exitCode = 1;
 }
 
 function cmdInit(): void {
@@ -330,7 +369,7 @@ async function main(): Promise<void> {
       cmdStatus(rest.includes('--report'));
       break;
     case 'audit':
-      cmdAudit(rest[0]);
+      await cmdAudit(rest[0]);
       break;
     case 'merge':
       await cmdMerge(rest[0]);

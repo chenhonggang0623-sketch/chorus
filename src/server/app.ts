@@ -532,6 +532,27 @@ export function createApp(deps: ServerDeps): Hono {
     return c.json({ ok: true, started, errors });
   });
 
+  app.post('/api/resume', async (c) => {
+    const body = (await c.req.json()) as { id?: string; prompt?: string };
+    const id = assertTaskId(body.id ?? '');
+    const brief = readBriefIfAny(deps, id);
+    if (!brief) return c.json({ ok: false, errors: [`missing brief for ${id}`] }, 400);
+    let task: Task;
+    try {
+      task = getTask(deps.db, id);
+    } catch {
+      return c.json({ ok: false, errors: [`${id} has not been started yet`] }, 400);
+    }
+    if (deps.registry.isRunning(id)) return c.json({ ok: false, errors: ['session still running'] }, 409);
+    try {
+      const session = startDevSession(deps, { id, brief, branch: task.branch, manualPrompt: body.prompt });
+      session.done.catch(() => undefined);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ ok: false, errors: [(err as Error).message] }, 400);
+    }
+  });
+
   app.post('/api/tasks/:id/stop', (c) => {
     const id = assertTaskId(c.req.param('id'));
     const stopped = stopSession(deps, id);
@@ -584,7 +605,7 @@ export function createApp(deps: ServerDeps): Hono {
         base: task.base,
         testCommand: task.testCommand,
         testLogPath: join(taskDirOf(deps, id), 'test.log'),
-        allowedPaths: task.allowedPaths,
+        allowedPaths: [...task.allowedPaths, ...deps.config.copyToWorktree],
       });
       if (result.conflicts) return c.json({ ok: false, errors: ['merge conflicts; resolve manually'] }, 409);
       if (result.testFailed || result.baseMoved) {

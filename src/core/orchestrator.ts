@@ -222,7 +222,10 @@ function spawnSession(
         // this entry; only release the slot that is still ours.
         deps.registry.detachIf(input.taskId, pid);
         try {
-          unlinkSync(pidFile);
+          // A repair or rework session writes the same pid path; removing the file
+          // blindly would leave that session untracked after a crash.
+          const current = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid?: number };
+          if (current.pid === pid) unlinkSync(pidFile);
         } catch {
           // already gone
         }
@@ -245,6 +248,8 @@ export interface DevSessionInput {
   branch: string;
   fixFailure?: string;
   reworkFindings?: string;
+  /** Free-form follow-up from `chorus resume`; continues the stored session. */
+  manualPrompt?: string;
   /** 'fresh' forces a new session; used to retry once after a missing --resume target. */
   sessionMode?: 'auto' | 'fresh';
 }
@@ -269,7 +274,7 @@ export function startDevSession(
   }
   markStarted(deps.db, input.id);
 
-  const isRepair = Boolean(input.fixFailure || input.reworkFindings);
+  const isRepair = Boolean(input.fixFailure || input.reworkFindings || input.manualPrompt);
   const resumeSessionId =
     isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
 
@@ -288,6 +293,7 @@ export function startDevSession(
       task: { id: input.id, branch: input.branch },
       fixFailure: input.fixFailure,
       reworkFindings: input.reworkFindings,
+      manualPrompt: input.manualPrompt,
       resumeSessionId,
       settingsPath: deps.settingsPath,
       testCommand: input.brief.testCommand,
@@ -316,7 +322,7 @@ export async function handleDevExit(
   const worktree = join(deps.worktrees, input.id);
   const logPath = join(deps.taskDir, input.id, 'session.log');
   const { code: exitCode, timedOut } = exit;
-  const isRepair = Boolean(input.fixFailure || input.reworkFindings);
+  const isRepair = Boolean(input.fixFailure || input.reworkFindings || input.manualPrompt);
   const resumeSessionId = isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
 
   const logText = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
@@ -358,16 +364,16 @@ export async function handleDevExit(
 
   // Hard gate before the expensive part: the dev session has no restore tool in
   // its whitelist, so an out-of-scope change can only be resolved by a human.
+  const allowed = [...task.allowedPaths, ...deps.config.copyToWorktree];
   const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
   const outside = [
-    ...outOfScopePaths(changed, task.allowedPaths),
-    ...untrackedOutside(
-      gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'),
-      task.allowedPaths,
-    ).map((path) => `${path} (untracked)`),
+    ...outOfScopePaths(changed, allowed),
+    ...untrackedOutside(gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'), allowed).map(
+      (path) => `${path} (untracked)`,
+    ),
   ];
   if (outside.length > 0) {
     writeFileSync(
@@ -433,16 +439,16 @@ export function startAuditSession(
   }
   // Defence in depth: the branch may have been touched between the pre-test gate
   // and this point. Gate again before any state change and before spending a session.
+  const allowed = [...task.allowedPaths, ...deps.config.copyToWorktree];
   const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
   const outside = [
-    ...outOfScopePaths(changed, task.allowedPaths),
-    ...untrackedOutside(
-      gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'),
-      task.allowedPaths,
-    ).map((path) => `${path} (untracked)`),
+    ...outOfScopePaths(changed, allowed),
+    ...untrackedOutside(gitOrThrow(worktree, 'status', '--porcelain', '--untracked-files=all'), allowed).map(
+      (path) => `${path} (untracked)`,
+    ),
   ];
   if (outside.length > 0) {
     writeFileSync(
