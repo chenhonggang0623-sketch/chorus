@@ -1,19 +1,20 @@
 import { DatabaseSync } from 'node:sqlite';
 
-const MIGRATIONS: Array<{ column: string; sql: string }> = [
-  { column: 'cost_usd', sql: 'ALTER TABLE tasks ADD COLUMN cost_usd REAL' },
-  { column: 'duration_ms', sql: 'ALTER TABLE tasks ADD COLUMN duration_ms INTEGER' },
-  { column: 'started_at', sql: 'ALTER TABLE tasks ADD COLUMN started_at TEXT' },
-  { column: 'last_activity_at', sql: 'ALTER TABLE tasks ADD COLUMN last_activity_at TEXT' },
-  { column: 'test_status', sql: 'ALTER TABLE tasks ADD COLUMN test_status TEXT' },
-  { column: 'test_attempts', sql: 'ALTER TABLE tasks ADD COLUMN test_attempts INTEGER NOT NULL DEFAULT 0' },
-  { column: 'review_attempts', sql: 'ALTER TABLE tasks ADD COLUMN review_attempts INTEGER NOT NULL DEFAULT 0' },
+const MIGRATIONS: Array<{ table: string; column: string; sql: string }> = [
+  { table: 'tasks', column: 'cost_usd', sql: 'ALTER TABLE tasks ADD COLUMN cost_usd REAL' },
+  { table: 'tasks', column: 'duration_ms', sql: 'ALTER TABLE tasks ADD COLUMN duration_ms INTEGER' },
+  { table: 'tasks', column: 'started_at', sql: 'ALTER TABLE tasks ADD COLUMN started_at TEXT' },
+  { table: 'tasks', column: 'last_activity_at', sql: 'ALTER TABLE tasks ADD COLUMN last_activity_at TEXT' },
+  { table: 'tasks', column: 'test_status', sql: 'ALTER TABLE tasks ADD COLUMN test_status TEXT' },
+  { table: 'tasks', column: 'test_attempts', sql: 'ALTER TABLE tasks ADD COLUMN test_attempts INTEGER NOT NULL DEFAULT 0' },
+  { table: 'tasks', column: 'review_attempts', sql: 'ALTER TABLE tasks ADD COLUMN review_attempts INTEGER NOT NULL DEFAULT 0' },
+  { table: 'audits', column: 'head_sha', sql: 'ALTER TABLE audits ADD COLUMN head_sha TEXT' },
 ];
 
 function migrate(db: DatabaseSync): void {
-  const columns = db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
-  const existing = new Set(columns.map((c) => c.name));
   for (const migration of MIGRATIONS) {
+    const columns = db.prepare(`PRAGMA table_info(${migration.table})`).all() as Array<{ name: string }>;
+    const existing = new Set(columns.map((c) => c.name));
     if (!existing.has(migration.column)) db.exec(migration.sql);
   }
 }
