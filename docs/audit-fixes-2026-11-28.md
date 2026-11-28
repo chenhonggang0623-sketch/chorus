@@ -58,7 +58,28 @@
 5. 审计与开发默认同模型，提示注入盲区仍在。
 6. `scripts/e2e.sh` 与 `kill -9` 接管的手工验证本轮未执行；单测覆盖了 CLI 全链路、接管判定与合并门禁。
 
-## 5. 验证
+## 5. 第二轮复审的处理
+
+复审目录：`00-复审总览.md`（6 条 P2、6 条 P3，全部为上一轮修复的残留或回归）。
+
+| # | 问题 | 处理 |
+| --- | --- | --- |
+| N-01 | 非 slug 任务目录让看板 400 | `draftIds` 用 `TASK_ID_RE` 过滤，坏目录被忽略而不是抛错。 |
+| N-02 | 仓库内符号链接读到仓库外 | `repoFileIn` 对存在的目标做 `realpath` 复核，链接指向仓库外一律 400。 |
+| N-03 | 审计绑定"退出时 HEAD"而非被审 diff 的 HEAD | 启动审计时把 HEAD 写进 `audit.head` 并传入退出处理；退出时 HEAD 与它不符则写 `Audit invalidated`、转 `needs-human`、不记录 verdict。接管路径从文件读取同一个值。 |
+| N-04 | serve 无单实例锁；退出无条件删状态文件 | 启动前检查 `serve.json` 的 pid 是否存活，存活则拒绝；`close()` 只删自己 pid 的状态文件。 |
+| N-05 | `uncaughtException` 吞掉 EADDRINUSE，静默退出 0 | 崩溃兜底改为 listen 成功后才注册；`server.on('error')` 在启动失败时打印并以 1 退出。 |
+| N-11 | 测试产物让每次合并被拒 | 撤销"未跟踪文件硬阻断"：未跟踪文件不进合并，测试命令的构建产物不再阻塞测试前/审计前/合并前三道门。P2-10 相应回退为文档化限制。 |
+| N-06 | 有 serve 时 `chorus audit` 立即退出 0 | CLI 在 serve 模式下轮询任务状态直到审计结束，打印 verdict，非 PASS 退出码 2；超过 `auditTimeoutMinutes + 2` 报错。 |
+| N-07 | testing 阶段显示"待审计" | `boardColumn` 只有在没有注册会话时才进入 `needAudit`。 |
+| N-08 | `/api/start` 对 merged 任务 500 | 每个 id 的启动单独捕获，整批都失败时返回 409 并带上原因。 |
+| N-09 | `activeScopes` 对坏 `allowed_paths` 抛错 | 解析失败或非数组的行直接跳过冲突检查。 |
+| N-10 | `pass → needs-human → running` 非原子 | 新增 `reopenTask`，两步在同一事务里 compare-and-set。 |
+| N-12 | `chorus new` 在修复会话仍在跑时返回 | `handleDevExit` 等修复链的 `done` 再解析，命令行模式返回时会话确实结束。 |
+
+复审未再提出的项：P1-01/02/04 判为已修复；P1-03 在本节 N-03 闭环；P2-7 的 `testEvidence`/`resultMd` 未截断，仍可能在大测试日志下触发 argv 上限（见残留风险）。
+
+## 6. 验证
 
 - `npm test`：161 通过（基线 148）。
 - `tsc --noEmit`：无错误。
