@@ -66,7 +66,7 @@ alias chorus="node /path/to/chorus/src/cli.ts"
 cd /path/to/your-repo
 chorus serve                # http://127.0.0.1:8787
 chorus serve --port 9000
-chorus serve --host 0.0.0.0 # 对外绑定会打印警告：控制台没有认证
+chorus serve --host 0.0.0.0 --allow-remote  # 非回环地址必须显式确认
 chorus serve --stop         # 停掉本仓库的控制台
 ```
 
@@ -97,7 +97,7 @@ $EDITOR .chorus/tasks/user-pagination/brief.md
 ## 6. 跑一轮
 
 ```bash
-chorus new t1 --confirm   # 确认任务书 + 建 worktree + 起后台会话
+chorus new t1 --confirm   # 确认任务书 + 建 worktree + 起会话（没有 serve 时在前台等到测试跑完）
 chorus status      # 看板；--report 出墙钟与人工介入次数
 chorus audit t1    # 只读审计，写 audit.md
 chorus merge t1    # PASS 后本地 --no-ff 合并
@@ -105,6 +105,8 @@ chorus resume t1   # BLOCK 后回原会话返工
 ```
 
 或者在页面上：**看板 → 勾选 → 启动选中**，之后点「审计」「合并」。
+
+**会话只有一个所有者**：`chorus serve` 在跑时，`chorus new / resume / audit` 通过本地 HTTP 交给服务器，CLI 立即返回；没有 serve 时由 CLI 进程自己拥有会话，前台等到测试门禁跑完。两种情况下 `session.pid` 都会落盘，服务器崩溃后重启能接管仍在跑的会话。
 
 自动化部分：
 
@@ -115,7 +117,7 @@ chorus resume t1   # BLOCK 后回原会话返工
 | 自动修复 | 测试失败就带失败输出起修复会话，上限 2 次；仍失败转 `needs-human` |
 | 审计 | 仅当最近一次测试为 `pass`；只读会话写 `audit.md`，首行 `VERDICT: PASS\|BLOCK` |
 | 自动返工 | 审计 `BLOCK` 就带 findings 起一次返工会话；再 BLOCK 转 `needs-human` |
-| 合并 | 仅当测试 `pass` 且审计 `PASS`；拒绝已提交 `result.md` 的分支 |
+| 合并 | 仅当测试 `pass` 且**同一 HEAD** 上的审计 `PASS`；拒绝零提交分支、已提交 `result.md`、越界改动（含重命名/删除、未跟踪文件）；rebase 后重跑测试 |
 
 ## 7. 状态机
 
@@ -174,13 +176,15 @@ needs-human → running | auditing | merged（人工处置后重跑）
 
 ## 10. 安全契约
 
-- deny（任何模式都拦）：`git push`、`git reset --hard`、`rm -rf`
+- deny 是护栏，不是边界：常见形式的 `git push`、`git reset --hard`、`rm -rf` 会被拦，但前缀变体（`command git push`、`sh -c '…'`）拦不住。整个项目默认 `bypassPermissions`，真正的边界是"谁能访问这个端口"。
 - 会话只提交改动的源码与配置文件；`result.md` 等产物一律不提交
 - `merge` 拒绝已提交 `result.md` 的分支；rebase 前把 untracked 产物挪开，结束后还原
-- brief 的 `allowed paths` 是白名单，审计会检查越界改动
+- brief 的 `allowed paths` 是白名单，由代码在测试前、审计前、合并前各判定一次；重命名不再隐藏被删除的旧路径，未跟踪文件也算
+- 审计结论绑定被审的那个 commit；之后再有提交，合并前必须重新审计
 - bypass 模式不防提示注入，只在可信仓库、本机或隔离环境使用。Claude Code 文档原文："`bypassPermissions` offers no protection against prompt injection or unintended actions."
+- 测试证据（`test.log`）由服务器写，但会话在 bypass 模式下有权改写它：它防模型幻觉，不防故意造假。
 - chorus 不推送任何东西；何时推给 CI 由你决定
-- 控制台没有认证，默认只绑 `127.0.0.1`；绑 `0.0.0.0` 前自己加防护
+- 控制台没有登录：任何能访问这个端口的人等价于能在你的仓库里跑命令。默认只绑 `127.0.0.1`，并校验 `Host`/`Origin`、拒绝跨站可发的 `text/plain` 写请求；绑非回环地址必须显式 `--allow-remote`。
 
 ## 11. 已知限制
 
@@ -188,6 +192,8 @@ needs-human → running | auditing | merged（人工处置后重跑）
 - 从桌面 App 的 Bash 工具启动，会话报 `Not logged in`，见前置条件。
 - 后台会话可能忽略 bypass 请求（日志出现 "Bypass permissions was requested at launch and ignored"）。此时在 `~/.claude/settings.json` 加 `"skipDangerousModePermissionPrompt": true`，或把 `permissionMode` 改成 `acceptEdits`。
 - 审计用 plan 模式只读运行；模型没输出首行 `VERDICT: PASS|BLOCK` 时任务转 `needs-human`。
+- 会话、测试、审计的超时都可配（`sessionTimeoutMinutes` 90 / `auditTimeoutMinutes` 30 / `testTimeoutMinutes` 30），0 表示不限。
+- 没有 serve 时 `chorus new` / `chorus resume` 在前台占用终端；想在后台跑就先起 `chorus serve`。
 - `node:sqlite` 仍标记 experimental；API 变动时回退 `better-sqlite3` 只改 `src/core/db.ts`。
 - 审计与开发默认同模型，盲区同源。
 - 不自动拆到「合并即上线」：拆任务、解决冲突、推送远端仍是人的活。
