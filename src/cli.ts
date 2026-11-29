@@ -28,7 +28,14 @@ import { lastAudit, recordAudit } from './core/audits.ts';
 import { acquireLock } from './core/lock.ts';
 import { git, gitOrThrow } from './core/git.ts';
 import { BadInput, assertTaskId } from './core/ids.ts';
-import { SessionRegistry, startDevSession, type OrchestratorDeps } from './core/orchestrator.ts';
+import {
+  SessionRegistry,
+  liveDevSessionCount,
+  startDevSession,
+  type OrchestratorDeps,
+} from './core/orchestrator.ts';
+import { policyOf, snapshotPolicy } from './core/policy.ts';
+import { slotFor, slotRefusal } from './core/slots.ts';
 import { isAlive, readServeState } from './server/pidfile.ts';
 
 const BIN = process.env.CHORUS_CLAUDE_BIN ?? 'claude';
@@ -145,6 +152,11 @@ async function cmdNew(id: string | undefined, flags: string[] = []): Promise<voi
   const dir = taskDir(paths, id);
   const lock = acquireLock(join(dir, 'task.lock'));
   try {
+    const config = loadRepoConfig(paths);
+    // No server is running here, so the limit is enforced across processes: every
+    // live session.pid counts, this process has not written one yet.
+    const slot = { occupied: liveDevSessionCount(cliDeps(paths, db)), max: config.maxConcurrent, human: false };
+    if (!slotFor(slot)) die(slotRefusal(slot));
     const branch = `orch/${id}`;
     createTask(db, {
       id,
@@ -152,6 +164,7 @@ async function cmdNew(id: string | undefined, flags: string[] = []): Promise<voi
       base: brief.base,
       allowedPaths: brief.allowedPaths,
       testCommand: brief.testCommand,
+      policy: snapshotPolicy(config),
     });
     const worktree = createWorktree(repo, {
       taskId: id,
@@ -159,7 +172,6 @@ async function cmdNew(id: string | undefined, flags: string[] = []): Promise<voi
       base: brief.base,
       root: paths.root,
     });
-    const config = loadRepoConfig(paths);
     copyRepoFiles(repo, worktree.path, config.copyToWorktree);
 
     // No server is running, so this process owns the session: it stays in the
@@ -210,7 +222,15 @@ function cmdStatus(report: boolean): void {
         created && merged
           ? `${Math.round((Date.parse(merged.ts) - Date.parse(created.ts)) / 60000)}m`
           : 'open';
-      console.log(`${row.id}\twall=${wall}\thuman-interventions=${human.n}`);
+      // Which policy the tree was produced under, and which commit the audit judged.
+      const policy = db.prepare('SELECT policy_digest FROM tasks WHERE id = ?').get(row.id) as
+        | { policy_digest: string | null }
+        | undefined;
+      const audit = lastAudit(db, row.id);
+      const short = (sha: string | null | undefined): string => (sha ? sha.slice(0, 8) : '-');
+      console.log(
+        `${row.id}\twall=${wall}\thuman-interventions=${human.n}\tpolicy=${short(policy?.policy_digest)}\taudit-head=${short(audit?.headSha)}\taudit-policy=${short(audit?.policyDigest)}`,
+      );
     }
   }
 }
@@ -265,6 +285,10 @@ async function cmdAudit(id: string | undefined): Promise<void> {
     );
   }
 
+  // A manual audit is a person's action; it may take the reserved extra slot.
+  const slot = { occupied: liveDevSessionCount(cliDeps(paths, db)), max: loadRepoConfig(paths).maxConcurrent, human: true };
+  if (!slotFor(slot)) die(slotRefusal(slot));
+
   if (task.status === 'running' || task.status === 'pass' || task.status === 'needs-human') {
     transition(db, id, 'auditing');
   }
@@ -277,6 +301,7 @@ async function cmdAudit(id: string | undefined): Promise<void> {
   const resultMd = resultPath ? readFileSync(resultPath, 'utf8') : undefined;
 
   const config = loadRepoConfig(paths);
+  const policy = policyOf(task, config).policy;
   const run = spawnSync(BIN, buildAuditArgs({
     prompt: buildAuditPrompt({
       brief,
@@ -286,15 +311,15 @@ async function cmdAudit(id: string | undefined): Promise<void> {
       resultMd,
     }),
     settingsPath: paths.settings,
-    model: config.model,
-    auditEffort: config.auditEffort,
+    model: policy.model,
+    auditEffort: policy.auditEffort,
   }), { cwd: worktree, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 
   const reportPath = join(taskDir(paths, id), 'audit.md');
   writeFileSync(reportPath, `${extractResult(run.stdout ?? '')}\n`);
 
   const verdict = parseVerdict(run.stdout ?? '');
-  if (verdict) recordAudit(db, id, verdict, reportPath, head);
+  if (verdict) recordAudit(db, id, verdict, reportPath, head, policy.digest);
   if (verdict === 'PASS') transition(db, id, 'pass');
   else if (verdict === 'BLOCK') transition(db, id, 'blocked');
   else transition(db, id, 'needs-human');
@@ -310,6 +335,7 @@ async function cmdMerge(id: string | undefined): Promise<void> {
   const task = getTask(db, id);
   const worktree = join(paths.worktrees, id);
   const audit = lastAudit(db, id);
+  const policy = policyOf(task, loadRepoConfig(paths)).policy;
   const dirty = git(worktree, 'status', '--porcelain', '--untracked-files=no').stdout !== '';
   const head = git(worktree, 'rev-parse', 'HEAD');
   const errors = precheckMerge({
@@ -318,6 +344,8 @@ async function cmdMerge(id: string | undefined): Promise<void> {
     dirty,
     auditedHead: audit?.headSha ?? null,
     currentHead: head.ok ? head.stdout : null,
+    auditedPolicy: audit?.policyDigest ?? null,
+    currentPolicy: policy.digest,
   });
   if (errors.length > 0) die(errors.join('\n'));
 
@@ -329,8 +357,8 @@ async function cmdMerge(id: string | undefined): Promise<void> {
       base: task.base,
       testCommand: task.testCommand,
       testLogPath: join(taskDir(paths, id), 'test.log'),
-      allowedPaths: [...task.allowedPaths, ...loadRepoConfig(paths).copyToWorktree],
-      testTimeoutMs: loadRepoConfig(paths).testTimeoutMinutes * 60_000,
+      allowedPaths: [...task.allowedPaths, ...policy.copyToWorktree],
+      testTimeoutMs: policy.testTimeoutMinutes * 60_000,
     });
   } catch (err) {
     die((err as Error).message);
@@ -368,8 +396,11 @@ async function cmdResume(id: string | undefined, prompt: string): Promise<void> 
     return;
   }
 
+  const deps = cliDeps(paths, db);
+  const slot = { occupied: liveDevSessionCount(deps), max: deps.config.maxConcurrent, human: true };
+  if (!slotFor(slot)) die(slotRefusal(slot));
   const brief = readBrief(paths, id);
-  const session = startDevSession(cliDeps(paths, db), { id, brief, branch: task.branch, manualPrompt: text });
+  const session = startDevSession(deps, { id, brief, branch: task.branch, manualPrompt: text });
   const outcome = await session.done;
   const after = getTask(db, id);
   console.log(

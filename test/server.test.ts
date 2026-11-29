@@ -8,6 +8,7 @@ import { chorusPaths, DEFAULT_CONFIG } from '../src/core/config.ts';
 import { openDb } from '../src/core/db.ts';
 import { formatBrief, type Brief } from '../src/core/brief.ts';
 import { SessionRegistry } from '../src/core/orchestrator.ts';
+import { snapshotPolicy } from '../src/core/policy.ts';
 import { createTask, transition } from '../src/core/tasks.ts';
 import { boardColumn, createApp, listTasks, type ServerDeps } from '../src/server/app.ts';
 
@@ -241,6 +242,45 @@ test('starting more tasks than the concurrency limit is refused', async () => {
   assert.match(body.errors[0], /concurrency limit/);
 });
 
+test('a session running elsewhere uses the limit, and a person keeps the extra slot', async () => {
+  const deps = setup();
+  deps.config = { ...deps.config, maxConcurrent: 1 };
+  confirmBrief(deps, 't1');
+  createTask(deps.db, {
+    id: 't1',
+    branch: 'orch/t1',
+    base: 'dev-ai',
+    allowedPaths: ['src/a/**'],
+    testCommand: 'true',
+    policy: snapshotPolicy(deps.config),
+  });
+  transition(deps.db, 't1', 'running');
+  transition(deps.db, 't1', 'needs-human');
+  // A foreground `chorus new` in another process leaves only this trace.
+  mkdirSync(join(deps.paths.tasks, 't9'), { recursive: true });
+  writeFileSync(
+    join(deps.paths.tasks, 't9', 'session.pid'),
+    JSON.stringify({ pid: process.pid, kind: 'dev', startedAt: new Date().toISOString() }),
+  );
+
+  const app = createApp(deps);
+  const start = await app.request('/api/start', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: ['t1'] }),
+  });
+  assert.equal(start.status, 409);
+  const refused = (await start.json()) as { errors: string[] };
+  assert.match(refused.errors.join(' '), /concurrency limit reached/);
+
+  const resume = await app.request('/api/resume', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 't1', prompt: 'please continue' }),
+  });
+  assert.equal(resume.status, 200);
+});
+
 test('split turns a fake model answer into drafts', async () => {
   const deps = setup();
   const answers = mkdtempSync(join(tmpdir(), 'chorus-split-'));
@@ -415,7 +455,14 @@ test('starting a merged task reports 409 instead of 500', async () => {
   const deps = setup();
   mkdirSync(join(deps.paths.worktrees, 't1'), { recursive: true });
   writeFileSync(join(deps.paths.tasks, 't1', 'confirmed'), 'ok\n');
-  createTask(deps.db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths: ['src/a/**'], testCommand: 'true' });
+  createTask(deps.db, {
+    id: 't1',
+    branch: 'orch/t1',
+    base: 'dev-ai',
+    allowedPaths: ['src/a/**'],
+    testCommand: 'true',
+    policy: snapshotPolicy(deps.config),
+  });
   transition(deps.db, 't1', 'running');
   transition(deps.db, 't1', 'auditing');
   transition(deps.db, 't1', 'pass');
