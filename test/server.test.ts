@@ -9,7 +9,7 @@ import { openDb } from '../src/core/db.ts';
 import { formatBrief, type Brief } from '../src/core/brief.ts';
 import { SessionRegistry } from '../src/core/orchestrator.ts';
 import { snapshotPolicy } from '../src/core/policy.ts';
-import { createTask, transition } from '../src/core/tasks.ts';
+import { canTransition, createTask, getTask, transition } from '../src/core/tasks.ts';
 import { boardColumn, createApp, listTasks, type ServerDeps } from '../src/server/app.ts';
 
 const brief: Brief = {
@@ -168,7 +168,10 @@ test('inbox lists a needs-human task', async () => {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ids: ['t1'] }),
   });
-  deps.db.prepare("UPDATE tasks SET status = 'needs-human' WHERE id = 't1'").run();
+  // The status column is narrowed; drive the legacy status through the machine so
+  // the transition event the derivation replays is recorded too.
+  const current = getTask(deps.db, 't1').status;
+  if (canTransition(current, 'needs-human')) transition(deps.db, 't1', 'needs-human');
   const body = (await (await app.request('/api/inbox')).json()) as {
     items: Array<{ id: string; kind: string }>;
   };

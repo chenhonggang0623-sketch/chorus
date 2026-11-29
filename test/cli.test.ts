@@ -120,12 +120,14 @@ test('new launches a session and records it', () => {
     process.execPath,
     [
       '-e',
-      `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(${JSON.stringify(db)});const row=db.prepare('SELECT status, session_id, test_status FROM tasks WHERE id=?').get('t1');console.log(JSON.stringify(row));`,
+      `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(${JSON.stringify(db)});const row=db.prepare('SELECT status, session_id, test_status FROM tasks WHERE id=?').get('t1');const last=db.prepare("SELECT type FROM events WHERE task_id='t1' AND type LIKE 'transition:%' ORDER BY id DESC LIMIT 1").get();console.log(JSON.stringify({row,last:last?.type}));`,
     ],
     { encoding: 'utf8' },
   );
-  const row = JSON.parse(q.stdout.trim());
-  assert.equal(row.status, 'running');
+  const { row, last } = JSON.parse(q.stdout.trim());
+  // Storage is narrowed; the legacy status is replayed from the transition event.
+  assert.equal(row.status, 'open');
+  assert.equal(last, 'transition:queued->running');
   assert.equal(row.session_id, 'sess-1');
   // the CLI owned the session: it ran the test command before returning
   assert.equal(row.test_status, 'pass');

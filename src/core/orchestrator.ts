@@ -685,10 +685,14 @@ export function handleAuditExit(
 
 export function stopSession(deps: OrchestratorDeps, id: string): boolean {
   const stopped = deps.registry.stop(id);
-  const row = deps.db.prepare('SELECT status FROM tasks WHERE id = ?').get(id) as
-    | { status: string }
-    | undefined;
-  if (row && canTransition(row.status as never, 'needs-human')) {
+  let status: string | null = null;
+  try {
+    // Read the derived status: the stored column only says open/ended.
+    status = getTask(deps.db, id).status;
+  } catch {
+    // task row may be gone; nothing to record
+  }
+  if (status && canTransition(status as never, 'needs-human')) {
     transition(deps.db, id, 'needs-human');
   }
   return stopped;
