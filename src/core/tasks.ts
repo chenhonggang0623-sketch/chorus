@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { PolicySnapshot } from './policy.ts';
 
 export type TaskStatus =
   | 'queued'
@@ -24,6 +25,10 @@ export interface Task {
   testStatus: 'pass' | 'fail' | null;
   testAttempts: number;
   reviewAttempts: number;
+  /** Identity of the policy this task runs under; null for rows created before snapshots. */
+  policyDigest: string | null;
+  /** The frozen policy itself; null for rows created before snapshots. */
+  policyJson: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -34,6 +39,8 @@ export interface NewTask {
   base: string;
   allowedPaths: string[];
   testCommand: string;
+  /** Frozen at creation: later config edits must not change what this task runs with. */
+  policy: PolicySnapshot;
 }
 
 const TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
@@ -66,6 +73,8 @@ interface TaskRow {
   test_status: 'pass' | 'fail' | null;
   test_attempts: number | null;
   review_attempts: number | null;
+  policy_digest: string | null;
+  policy_json: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -86,6 +95,8 @@ function rowToTask(row: TaskRow): Task {
     testStatus: row.test_status ?? null,
     testAttempts: row.test_attempts ?? 0,
     reviewAttempts: row.review_attempts ?? 0,
+    policyDigest: row.policy_digest ?? null,
+    policyJson: row.policy_json ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -105,8 +116,9 @@ export function createTask(db: DatabaseSync, input: NewTask): Task {
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(
-      `INSERT INTO tasks (id, branch, base, status, allowed_paths, test_command, session_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (id, branch, base, status, allowed_paths, test_command, session_id,
+                          policy_digest, policy_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       input.id,
       input.branch,
@@ -115,10 +127,16 @@ export function createTask(db: DatabaseSync, input: NewTask): Task {
       JSON.stringify(input.allowedPaths),
       input.testCommand,
       null,
+      input.policy.digest,
+      JSON.stringify(input.policy),
       now,
       now,
     );
-    appendEvent(db, input.id, 'created', { branch: input.branch, base: input.base });
+    appendEvent(db, input.id, 'created', {
+      branch: input.branch,
+      base: input.base,
+      policyDigest: input.policy.digest,
+    });
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -131,6 +149,22 @@ export function getTask(db: DatabaseSync, id: string): Task {
   const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as TaskRow | undefined;
   if (!row) throw new Error(`task not found: ${id}`);
   return rowToTask(row);
+}
+
+/**
+ * Replace a task's frozen policy when a new session starts under a changed config.
+ * The old snapshot goes into the event, so "what changed mid-task" stays answerable.
+ */
+export function setPolicy(db: DatabaseSync, id: string, policy: PolicySnapshot): Task {
+  const current = getTask(db, id);
+  db.prepare('UPDATE tasks SET policy_digest = ?, policy_json = ?, updated_at = ? WHERE id = ?').run(
+    policy.digest,
+    JSON.stringify(policy),
+    new Date().toISOString(),
+    id,
+  );
+  appendEvent(db, id, 'policy:replaced', { from: current.policyDigest, to: policy.digest });
+  return getTask(db, id);
 }
 
 export function setSessionId(db: DatabaseSync, id: string, sessionId: string): Task {

@@ -76,6 +76,30 @@ test('precheckMerge refuses an audit that did not judge HEAD', () => {
   assert.match(legacy.join(' '), /not bound to a commit/);
 });
 
+test('precheckMerge refuses an audit that ran under another policy', () => {
+  const stale = precheckMerge({
+    status: 'pass',
+    auditVerdict: 'PASS',
+    dirty: false,
+    auditedHead: 'aaa',
+    currentHead: 'aaa',
+    auditedPolicy: 'old',
+    currentPolicy: 'new',
+  });
+  assert.match(stale.join(' '), /re-audit before merging/);
+  // A legacy record has no policy digest; it is a warning, not a blocker.
+  const legacy = precheckMerge({
+    status: 'pass',
+    auditVerdict: 'PASS',
+    dirty: false,
+    auditedHead: 'aaa',
+    currentHead: 'aaa',
+    auditedPolicy: null,
+    currentPolicy: 'new',
+  });
+  assert.deepEqual(legacy, []);
+});
+
 test('mergeTask merges a clean branch with --no-ff', async () => {
   const repo = makeRepo();
   const root = mkdtempSync(join(tmpdir(), 'orch-root-'));

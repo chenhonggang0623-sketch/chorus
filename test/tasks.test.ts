@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import { openDb } from '../src/core/db.ts';
+import { snapshotPolicy } from '../src/core/policy.ts';
 import { createTask, getTask, transition, canTransition, setSessionId } from '../src/core/tasks.ts';
 
+const POLICY = snapshotPolicy(DEFAULT_CONFIG);
 const tmpDb = () => openDb(join(mkdtempSync(join(tmpdir(), 'chorus-')), 'state.db'));
 
 test('createTask stores a queued task with its fields', () => {
@@ -16,6 +19,7 @@ test('createTask stores a queued task with its fields', () => {
     base: 'dev-ai',
     allowedPaths: ['src/a/**'],
     testCommand: 'mvn -pl a test',
+    policy: POLICY,
   });
   assert.equal(t.status, 'queued');
   assert.equal(t.branch, 'orch/t1');
@@ -26,7 +30,7 @@ test('createTask stores a queued task with its fields', () => {
 
 test('transition queued to running sets status and appends event', () => {
   const db = tmpDb();
-  createTask(db, { id: 't1', branch: 'b', base: 'dev-ai', allowedPaths: [], testCommand: 'true' });
+  createTask(db, { id: 't1', branch: 'b', base: 'dev-ai', allowedPaths: [], testCommand: 'true', policy: POLICY });
   const t = transition(db, 't1', 'running');
   assert.equal(t.status, 'running');
   const events = db.prepare('SELECT type FROM events WHERE task_id = ? ORDER BY id').all('t1') as Array<{ type: string }>;
@@ -35,7 +39,7 @@ test('transition queued to running sets status and appends event', () => {
 
 test('illegal transition is rejected', () => {
   const db = tmpDb();
-  createTask(db, { id: 't1', branch: 'b', base: 'dev-ai', allowedPaths: [], testCommand: 'true' });
+  createTask(db, { id: 't1', branch: 'b', base: 'dev-ai', allowedPaths: [], testCommand: 'true', policy: POLICY });
   assert.throws(() => transition(db, 't1', 'merged'), /illegal transition/i);
 });
 
@@ -53,7 +57,7 @@ test('canTransition follows the state machine', () => {
 
 test('setSessionId stores the resume handle', () => {
   const db = tmpDb();
-  createTask(db, { id: 't1', branch: 'b', base: 'dev-ai', allowedPaths: [], testCommand: 'true' });
+  createTask(db, { id: 't1', branch: 'b', base: 'dev-ai', allowedPaths: [], testCommand: 'true', policy: POLICY });
   const t = setSessionId(db, 't1', 'sess-1');
   assert.equal(t.sessionId, 'sess-1');
   assert.equal(getTask(db, 't1').sessionId, 'sess-1');

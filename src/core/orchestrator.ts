@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Brief } from './brief.ts';
@@ -8,6 +8,7 @@ import { buildAuditPrompt, extractResult, parseVerdict } from './audit.ts';
 import { git, gitOrThrow } from './git.ts';
 import { budgetVerdict } from './budget.ts';
 import { recordAudit } from './audits.ts';
+import { policyOf, snapshotPolicy, type PolicySnapshot } from './policy.ts';
 import { buildAuditArgs, buildDevArgs } from './launcher.ts';
 import { lastRunSegment, parseStreamEvent, runTestCommand, runsSummary } from './runner.ts';
 import { outOfScopePaths } from './scope.ts';
@@ -20,6 +21,7 @@ import {
   recordSessionResult,
   reopenTask,
   recordTestRun,
+  setPolicy,
   setSessionId,
   transition,
 } from './tasks.ts';
@@ -124,6 +126,54 @@ export interface OrchestratorDeps {
   auditTimeoutMs?: number;
 }
 
+/** Per-task budget frozen in the snapshot; the per-run cap stays live, it is a deployment knob. */
+function budgetFor(deps: OrchestratorDeps, policy: PolicySnapshot) {
+  return {
+    perTaskUsd: policy.perTaskUsd,
+    perRunUsd: deps.config.budget.perRunUsd,
+    onExceed: policy.onExceed,
+  };
+}
+
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Dev sessions this repository has running, counted across processes: the in-memory
+ * registry covers this process, session.pid files cover a foreground CLI elsewhere.
+ */
+export function liveDevSessionCount(deps: OrchestratorDeps): number {
+  const ids = new Set<string>();
+  for (const session of deps.registry.list()) {
+    if (session.kind === 'dev') ids.add(session.taskId);
+  }
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(deps.taskDir);
+  } catch {
+    return ids.size;
+  }
+  for (const id of entries) {
+    if (ids.has(id)) continue;
+    try {
+      const raw = JSON.parse(
+        readFileSync(join(deps.taskDir, id, 'session.pid'), 'utf8'),
+      ) as { pid?: number; kind?: string };
+      if (raw.kind === 'dev' && typeof raw.pid === 'number' && pidAlive(raw.pid)) ids.add(id);
+    } catch {
+      // no pid file for this task: nothing is running it outside this process
+    }
+  }
+  return ids.size;
+}
+
 export interface SessionExit {
   code: number | null;
   timedOut: boolean;
@@ -168,6 +218,8 @@ function spawnSession(
     cwd: string;
     logPath: string;
     args: string[];
+    /** From the task's policy snapshot; 0 disables the timeout. */
+    timeoutMs: number;
     onExit: (exit: SessionExit) => void | Promise<void>;
   },
 ): number {
@@ -176,10 +228,7 @@ function spawnSession(
   closeSync(fd);
   const pid = child.pid ?? 0;
 
-  const configuredMs =
-    input.kind === 'audit'
-      ? deps.auditTimeoutMs ?? deps.config.auditTimeoutMinutes * 60_000
-      : deps.sessionTimeoutMs ?? deps.config.sessionTimeoutMinutes * 60_000;
+  const configuredMs = input.timeoutMs;
   let timedOut = false;
   const timer =
     configuredMs > 0
@@ -274,6 +323,16 @@ export function startDevSession(
   }
   markStarted(deps.db, input.id);
 
+  // A new session runs under the snapshot frozen at creation. If the config has
+  // changed since, the snapshot is replaced (the old value goes into an event) and
+  // the merge gate lets the older audit lapse: revalidated, not revoked.
+  const livePolicy = snapshotPolicy(deps.config);
+  let policy = policyOf(task, deps.config).policy;
+  if (task.policyJson && task.policyDigest !== livePolicy.digest) {
+    setPolicy(deps.db, input.id, livePolicy);
+    policy = livePolicy;
+  }
+
   // The tasks row freezes the contract at creation; a later brief edit must not
   // change what this task is allowed or tested with.
   const brief: Brief = {
@@ -306,10 +365,11 @@ export function startDevSession(
       resumeSessionId,
       settingsPath: deps.settingsPath,
       testCommand: brief.testCommand,
-      permissionMode: deps.config.permissionMode,
-      model: deps.config.model,
-      effort: deps.config.effort,
+      permissionMode: policy.permissionMode,
+      model: policy.model,
+      effort: policy.effort,
     }),
+    timeoutMs: deps.sessionTimeoutMs ?? policy.sessionTimeoutMinutes * 60_000,
     onExit: (exit) => handleDevExit(deps, frozen, exit, resolveDone),
   });
 
@@ -337,6 +397,7 @@ export async function handleDevExit(
     allowedPaths: task.allowedPaths,
     testCommand: task.testCommand,
   };
+  const policy = policyOf(task, deps.config).policy;
   const isRepair = Boolean(input.fixFailure || input.reworkFindings || input.manualPrompt);
   const resumeSessionId = isRepair && input.sessionMode !== 'fresh' ? task.sessionId : null;
 
@@ -379,7 +440,7 @@ export async function handleDevExit(
 
   // Hard gate before the expensive part: the dev session has no restore tool in
   // its whitelist, so an out-of-scope change can only be resolved by a human.
-  const allowed = [...task.allowedPaths, ...deps.config.copyToWorktree];
+  const allowed = [...task.allowedPaths, ...policy.copyToWorktree];
   const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
     .split('\n')
     .map((line) => line.trim())
@@ -403,12 +464,12 @@ export async function handleDevExit(
     command: brief.testCommand,
     logPath: join(deps.taskDir, input.id, 'test.log'),
     head,
-    timeoutMs: deps.config.testTimeoutMinutes * 60_000,
+    timeoutMs: policy.testTimeoutMinutes * 60_000,
   });
   const afterTest = recordTestRun(deps.db, input.id, test.ok ? 'pass' : 'fail');
 
   if (!test.ok) {
-    const budget = budgetVerdict(deps.config.budget, {
+    const budget = budgetVerdict(budgetFor(deps, policy), {
       taskCostUsd: afterTest.costUsd ?? 0,
       runCostUsd: deps.runCostUsd ?? 0,
     });
@@ -450,9 +511,12 @@ export function startAuditSession(
       `tests are ${task.testStatus ?? 'not run'} for ${input.id}; a green test run is required before auditing`,
     );
   }
+  // The audit judges the work under the policy the task was frozen with; it must not
+  // re-freeze, or every audit would silently adopt a config edited mid-task.
+  const policy = policyOf(task, deps.config).policy;
   // Defence in depth: the branch may have been touched between the pre-test gate
   // and this point. Gate again before any state change and before spending a session.
-  const allowed = [...task.allowedPaths, ...deps.config.copyToWorktree];
+  const allowed = [...task.allowedPaths, ...policy.copyToWorktree];
   const changed = gitOrThrow(worktree, 'diff', '--name-only', '--no-renames', `${task.base}...HEAD`)
     .split('\n')
     .map((line) => line.trim())
@@ -524,11 +588,12 @@ export function startAuditSession(
         resultMd,
       }),
       settingsPath: deps.settingsPath,
-      model: deps.config.model,
-      auditEffort: deps.config.auditEffort,
+      model: policy.model,
+      auditEffort: policy.auditEffort,
       outputFormat: 'stream-json',
     }),
-    onExit: (exit) => handleAuditExit(deps, input, exit, resolveDone, head),
+    timeoutMs: deps.auditTimeoutMs ?? policy.auditTimeoutMinutes * 60_000,
+    onExit: (exit) => handleAuditExit(deps, input, exit, resolveDone, head, policy.digest),
   });
 
   return { done };
@@ -544,6 +609,7 @@ export function handleAuditExit(
   exit: SessionExit,
   resolveDone: (outcome: SessionOutcome) => void = () => undefined,
   judgedHead?: string,
+  judgedPolicy?: string | null,
 ): void {
   const taskDir = join(deps.taskDir, input.id);
   const logPath = join(taskDir, 'audit.log');
@@ -585,15 +651,15 @@ export function handleAuditExit(
   const reportPath = join(taskDir, 'audit.md');
   writeFileSync(reportPath, `${text}\n`);
   const verdict = parseVerdict(raw);
-  if (verdict) {
-    recordAudit(deps.db, input.id, verdict, reportPath, judged);
-  }
   const current = getTask(deps.db, input.id);
+  if (verdict) {
+    recordAudit(deps.db, input.id, verdict, reportPath, judged, judgedPolicy ?? current.policyDigest);
+  }
   const next = verdict === 'PASS' ? 'pass' : verdict === 'BLOCK' ? 'blocked' : 'needs-human';
   if (canTransition(current.status, next)) transition(deps.db, input.id, next);
 
   if (verdict === 'BLOCK' && current.reviewAttempts < MAX_REWORK_ATTEMPTS) {
-    const budget = budgetVerdict(deps.config.budget, {
+    const budget = budgetVerdict(budgetFor(deps, policyOf(current, deps.config).policy), {
       taskCostUsd: current.costUsd ?? 0,
       runCostUsd: deps.runCostUsd ?? 0,
     });

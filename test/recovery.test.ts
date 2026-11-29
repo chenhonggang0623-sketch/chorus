@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import { openDb } from '../src/core/db.ts';
 import { SessionRegistry } from '../src/core/orchestrator.ts';
+import { snapshotPolicy } from '../src/core/policy.ts';
 import { createTask, getTask, transition } from '../src/core/tasks.ts';
 import type { ServerDeps } from '../src/server/app.ts';
 import { pollOrphans, reconcileTasks } from '../src/server/recovery.ts';
@@ -25,7 +26,14 @@ function harness() {
   const db = openDb(paths.db);
   mkdirSync(join(paths.tasks, 't1'), { recursive: true });
   mkdirSync(join(paths.worktrees, 't1'), { recursive: true });
-  createTask(db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths: ['src/**'], testCommand: 'true' });
+  createTask(db, {
+    id: 't1',
+    branch: 'orch/t1',
+    base: 'dev-ai',
+    allowedPaths: ['src/**'],
+    testCommand: 'true',
+    policy: snapshotPolicy(DEFAULT_CONFIG),
+  });
   transition(db, 't1', 'running');
   const deps: ServerDeps = {
     repo: root,

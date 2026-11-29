@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_CONFIG } from '../src/core/config.ts';
 import { openDb } from '../src/core/db.ts';
+import { snapshotPolicy } from '../src/core/policy.ts';
 import { createTask, getTask, recordTestRun, transition } from '../src/core/tasks.ts';
 import {
   SessionRegistry,
@@ -48,7 +49,12 @@ function gitRepo(path: string): void {
   run(['commit', '-m', 'base']);
 }
 
-function harness(script: string, allowedPaths: string[] = ['src/**'], testCommand = 'true') {
+function harness(
+  script: string,
+  allowedPaths: string[] = ['src/**'],
+  testCommand = 'true',
+  overrides: Partial<typeof DEFAULT_CONFIG> = {},
+) {
   const root = mkdtempSync(join(tmpdir(), 'chorus-orch-'));
   const db = openDb(join(root, 'state.db'));
   const taskDir = join(root, 'tasks');
@@ -56,14 +62,22 @@ function harness(script: string, allowedPaths: string[] = ['src/**'], testComman
   mkdirSync(join(taskDir, 't1'), { recursive: true });
   mkdirSync(join(worktrees, 't1'), { recursive: true });
   gitRepo(join(worktrees, 't1'));
-  createTask(db, { id: 't1', branch: 'orch/t1', base: 'dev-ai', allowedPaths, testCommand });
+  const config = { ...DEFAULT_CONFIG, copyToWorktree: [], ...overrides };
+  createTask(db, {
+    id: 't1',
+    branch: 'orch/t1',
+    base: 'dev-ai',
+    allowedPaths,
+    testCommand,
+    policy: snapshotPolicy(config),
+  });
   const deps: OrchestratorDeps = {
     db,
     taskDir,
     worktrees,
     registry: new SessionRegistry(),
     bin: fakeBin(script),
-    config: { ...DEFAULT_CONFIG, copyToWorktree: [] },
+    config,
     settingsPath: join(root, 'settings.json'),
   };
   return { root, db, taskDir, worktrees, deps };
@@ -189,6 +203,33 @@ test('the concurrency slot stays busy while the tests run', async () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   assert.equal(h.deps.registry.isRunning('t1'), false);
+});
+
+test('a config edit reaches only the next session, and replaces the frozen policy', async () => {
+  const h = harness(argsScript, ['src/**', 'args.log'], 'true', { model: 'frozen-model' });
+  const argsBrief = { ...brief, allowedPaths: ['src/**', 'args.log'] };
+  await startDevSession(h.deps, { id: 't1', brief: argsBrief, branch: 'orch/t1' }).done;
+  const argsPath = join(h.worktrees, 't1', 'args.log');
+  const first = readFileSync(argsPath, 'utf8').trim().split('\n')[0];
+  assert.match(first, /--model frozen-model/);
+  let events = h.db
+    .prepare("SELECT type, payload FROM events WHERE task_id = 't1'")
+    .all() as Array<{ type: string; payload: string | null }>;
+  assert.equal(events.some((event) => event.type === 'policy:replaced'), false);
+
+  h.deps.config = { ...h.deps.config, model: 'live-model' };
+  await startDevSession(h.deps, { id: 't1', brief: argsBrief, branch: 'orch/t1', sessionMode: 'fresh' }).done;
+  const lines = readFileSync(argsPath, 'utf8').trim().split('\n');
+  assert.match(lines[lines.length - 1], /--model live-model/);
+  events = h.db.prepare("SELECT type, payload FROM events WHERE task_id = 't1'").all() as Array<{
+    type: string;
+    payload: string | null;
+  }>;
+  const replaced = events.find((event) => event.type === 'policy:replaced');
+  assert.ok(replaced);
+  const payload = JSON.parse(replaced.payload ?? '{}') as { from?: string; to?: string };
+  assert.notEqual(payload.from, payload.to);
+  assert.equal(getTask(h.db, 't1').policyDigest, snapshotPolicy({ ...h.deps.config }).digest);
 });
 
 const argsScript = [
