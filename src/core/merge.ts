@@ -14,6 +14,10 @@ export interface PrecheckInput {
   auditedHead?: string | null;
   /** The branch's HEAD now. */
   currentHead?: string | null;
+  /** The policy digest in force during the newest audit; null for legacy records. */
+  auditedPolicy?: string | null;
+  /** The task's policy digest now. */
+  currentPolicy?: string | null;
 }
 
 export interface MergeInput {
@@ -54,6 +58,13 @@ export function precheckMerge(input: PrecheckInput): string[] {
   } else if (input.auditedHead !== input.currentHead) {
     errors.push(
       `the newest audit was for ${input.auditedHead}, HEAD is ${input.currentHead ?? 'unknown'}; re-audit before merging`,
+    );
+  }
+  // A resume under a changed config replaces the task's frozen policy; an audit from
+  // before that judged different session parameters and no longer covers this tree.
+  if (input.auditedPolicy && input.currentPolicy && input.auditedPolicy !== input.currentPolicy) {
+    errors.push(
+      `the newest audit ran under policy ${input.auditedPolicy}, the task now runs under ${input.currentPolicy}; re-audit before merging`,
     );
   }
   return errors;

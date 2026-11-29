@@ -9,6 +9,9 @@ const MIGRATIONS: Array<{ table: string; column: string; sql: string }> = [
   { table: 'tasks', column: 'test_attempts', sql: 'ALTER TABLE tasks ADD COLUMN test_attempts INTEGER NOT NULL DEFAULT 0' },
   { table: 'tasks', column: 'review_attempts', sql: 'ALTER TABLE tasks ADD COLUMN review_attempts INTEGER NOT NULL DEFAULT 0' },
   { table: 'audits', column: 'head_sha', sql: 'ALTER TABLE audits ADD COLUMN head_sha TEXT' },
+  { table: 'tasks', column: 'policy_digest', sql: 'ALTER TABLE tasks ADD COLUMN policy_digest TEXT' },
+  { table: 'tasks', column: 'policy_json', sql: 'ALTER TABLE tasks ADD COLUMN policy_json TEXT' },
+  { table: 'audits', column: 'policy_digest', sql: 'ALTER TABLE audits ADD COLUMN policy_digest TEXT' },
 ];
 
 function migrate(db: DatabaseSync): void {

@@ -389,7 +389,9 @@ chorus serve --stop            # 关掉本仓库的控制台
 
 实测一轮：粘贴需求 → 拆出 2 份草稿（路径不相交）→ 手工修正 test command → 保存为任务 → 启动其中一个 → 会话 90 秒、$0.43 → 服务器自己跑测试：通过 → 看板显示「测试通过」。
 
-**预算与并发**（`.chorus/config.json`，默认不设限）：`maxConcurrent` 控制同批启动上限；`budget.perTaskUsd` / `budget.perRunUsd` 是每任务与本轮的成本上限，`onExceed` 取 `warn`（只提示）或 `pause`（超限后不再自动起修复/返工会话）。
+**预算与并发**（`.chorus/config.json`，默认不设限）：`maxConcurrent` 是并发上限，`chorus serve` 与前台 `chorus new` 都检查，按跨进程的活会话计数；人工 `resume` / `audit` 有一个额外槽。`budget.perTaskUsd` 在任务创建时冻结，`budget.perRunUsd` 是本轮上限实时读取，`onExceed` 取 `warn`（只提示）或 `pause`（超限后不再自动起修复/返工会话）。
+
+**策略快照**：任务创建时把 `model`、`effort`、`auditEffort`、`permissionMode`、`copyToWorktree`、超时与单任务预算冻结进任务行。之后改 config 不会改变已有任务的会话参数；下一次新会话重新冻结并记录 `policy:replaced`，旧审计不再覆盖新策略，合并门禁会要求重新审计。`chorus status --report` 显示 `policy=` 与 `audit-head=` / `audit-policy=`。
 
 ## 15. 限制与下一步
 
