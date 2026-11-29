@@ -48,7 +48,15 @@ test('a running or auditing task with no live session is never working', () => {
       for (const auditVerdict of AUDIT_VERDICTS) {
         for (const launchFailed of [false, true]) {
           const result = stageOf({ status, sessionAlive: false, testStatus, auditVerdict, launchFailed });
-          assert.equal(result.stage, 'idle', `${status}/${testStatus}: ${result.reason}`);
+          // Never "working", and the only person case here is a green tree waiting
+          // for someone to start the audit.
+          const awaitingAudit =
+            status === 'running' && testStatus === 'pass' && auditVerdict !== 'PASS' && !launchFailed;
+          assert.equal(
+            result.stage,
+            awaitingAudit ? 'person' : 'idle',
+            `${status}/${testStatus}: ${result.reason}`,
+          );
         }
       }
     }
@@ -81,8 +89,9 @@ test('grounded states map to their stage, first match wins', () => {
 });
 
 test('green tests with no session wait for the audit or the merge', () => {
+  // Starting the audit is a person's action: the task cannot move on its own.
   assert.deepEqual(stageOf({ status: 'running', sessionAlive: false, testStatus: 'pass' }), {
-    stage: 'idle',
+    stage: 'person',
     reason: 'awaiting-audit',
   });
   assert.deepEqual(
