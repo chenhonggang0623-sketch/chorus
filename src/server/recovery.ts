@@ -75,9 +75,14 @@ function needsHuman(deps: ServerDeps, id: string, reason: string, pid?: number):
  * not match the recorded binary is treated as pid reuse and never killed.
  */
 export function reconcileTasks(deps: ServerDeps): Orphan[] {
-  const rows = deps.db
-    .prepare("SELECT id FROM tasks WHERE status IN ('running', 'auditing')")
+  // Storage says open/ended; only a derived running/auditing task needs reconciling.
+  const open = deps.db
+    .prepare("SELECT id FROM tasks WHERE status = 'open'")
     .all() as Array<{ id: string }>;
+  const rows = open.filter((row) => {
+    const status = getTask(deps.db, row.id).status;
+    return status === 'running' || status === 'auditing';
+  });
   const orphans: Orphan[] = [];
   for (const row of rows) {
     const pidPath = join(deps.taskDir, row.id, 'session.pid');
