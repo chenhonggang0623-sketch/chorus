@@ -5,7 +5,7 @@ import { openDb } from '../core/db.ts';
 import { SessionRegistry } from '../core/orchestrator.ts';
 import { createApp, type ServerDeps } from './app.ts';
 import { isAlive, readServeState, removeServeState, writeServeState } from './pidfile.ts';
-import { pollOrphans, reconcileTasks } from './recovery.ts';
+import { pollOrphans, reconcileTasks, replayLaunchIntents } from './recovery.ts';
 
 const BIN = process.env.CHORUS_CLAUDE_BIN ?? 'claude';
 
@@ -50,6 +50,9 @@ export function startServer(options: ServeOptions): { deps: ServerDeps; close: (
   const onUncaught = (err: unknown): void => console.error('uncaught exception:', err);
   const onRejection = (err: unknown): void => console.error('unhandled rejection:', err);
   let orphans = reconcileTasks(deps);
+  // A crash between the status commit and the spawn leaves an intent behind;
+  // replay it now that any surviving child has been adopted.
+  replayLaunchIntents(deps);
   let ticks = 0;
   const reaper = setInterval(() => {
     ticks += 1;
