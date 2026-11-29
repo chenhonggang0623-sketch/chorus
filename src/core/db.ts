@@ -59,6 +59,14 @@ export function openDb(path: string): DatabaseSync {
       verdict TEXT NOT NULL,
       report_path TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS launch_intents (
+      task_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      policy_digest TEXT,
+      created_at TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (task_id, kind)
+    );
     CREATE INDEX IF NOT EXISTS events_task_type ON events (task_id, type);
   `);
   migrate(db);

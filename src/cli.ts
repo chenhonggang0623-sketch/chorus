@@ -14,7 +14,9 @@ import {
   type Paths,
 } from './core/config.ts';
 import { openDb } from './core/db.ts';
-import { createTask, getTask, transition } from './core/tasks.ts';
+import { hasIntent } from './core/intents.ts';
+import { stageOf } from './core/stage.ts';
+import { createTask, getTask, transition, type TaskStatus } from './core/tasks.ts';
 import { parseBrief, validateBrief } from './core/brief.ts';
 import { hasConfirmMarker, setConfirmMarker } from './core/confirm.ts';
 import { createWorktree } from './core/worktree.ts';
@@ -54,6 +56,16 @@ function setup(): { repo: string; paths: Paths } {
 
 function taskDir(paths: Paths, id: string): string {
   return join(paths.tasks, id);
+}
+
+/** A foreground session writes session.pid; the CLI has no live registry to ask. */
+function pidSessionAlive(paths: Paths, id: string): boolean {
+  try {
+    const raw = JSON.parse(readFileSync(join(taskDir(paths, id), 'session.pid'), 'utf8')) as { pid?: number };
+    return typeof raw.pid === 'number' && isAlive(raw.pid);
+  } catch {
+    return false;
+  }
 }
 
 interface LiveServe {
@@ -192,17 +204,31 @@ function cmdStatus(report: boolean): void {
   const { paths } = setup();
   const db = openDb(paths.db);
   const rows = db
-    .prepare('SELECT id, status, branch, session_id FROM tasks ORDER BY id')
-    .all() as Array<{ id: string; status: string; branch: string; session_id: string | null }>;
+    .prepare('SELECT id, status, branch, session_id, test_status FROM tasks ORDER BY id')
+    .all() as unknown as Array<{
+    id: string;
+    status: string;
+    branch: string;
+    session_id: string | null;
+    test_status: 'pass' | 'fail' | null;
+  }>;
   if (rows.length === 0) {
     console.log('no tasks');
     return;
   }
-  console.log('ID\tSTATUS\tBRANCH\tAUDIT\tSESSION');
+  console.log('ID\tSTATUS\tSTAGE\tBRANCH\tAUDIT\tSESSION');
   for (const row of rows) {
     const audit = lastAudit(db, row.id);
+    // Same derivation the API and the board read, so the CLI cannot disagree.
+    const stage = stageOf({
+      status: row.status as TaskStatus,
+      sessionAlive: pidSessionAlive(paths, row.id),
+      testStatus: row.test_status,
+      auditVerdict: audit?.verdict ?? null,
+      launchFailed: hasIntent(db, row.id),
+    });
     console.log(
-      `${row.id}\t${row.status}\t${row.branch}\t${audit?.verdict ?? '-'}\t${row.session_id ?? '-'}`,
+      `${row.id}\t${row.status}\t${stage.stage}\t${row.branch}\t${audit?.verdict ?? '-'}\t${row.session_id ?? '-'}`,
     );
   }
   if (report) {

@@ -30,8 +30,11 @@ import { policyOf, snapshotPolicy } from '../core/policy.ts';
 import { slotFor, slotRefusal } from '../core/slots.ts';
 import { buildSplitPrompt, parseSplit } from '../core/split.ts';
 import { canTransition, createTask, getTask, transition, type Task, type TaskStatus } from '../core/tasks.ts';
+import { hasIntent } from '../core/intents.ts';
+import { stageOf, type Stage } from '../core/stage.ts';
 import { createWorktree } from '../core/worktree.ts';
 import { securityMiddleware } from './guard.ts';
+import { isAlive } from './pidfile.ts';
 
 export interface ServerDeps extends OrchestratorDeps {
   repo: string;
@@ -146,8 +149,21 @@ export interface TaskView {
   testAttempts: number;
   reviewAttempts: number;
   column: BoardColumn;
+  /** What the task needs now: a person, the machine, or nothing. Derived by stageOf. */
+  stage: Stage;
+  stageReason: string;
   /** False for a brief-only task whose 任务书 has not been confirmed yet. */
   confirmed: boolean;
+}
+
+/** A session started by a foreground CLI is not in this server's registry; its pid file is the signal. */
+function pidSessionAlive(deps: ServerDeps, id: string): boolean {
+  try {
+    const raw = JSON.parse(readFileSync(join(taskDirOf(deps, id), 'session.pid'), 'utf8')) as { pid?: number };
+    return typeof raw.pid === 'number' && isAlive(raw.pid);
+  } catch {
+    return false;
+  }
 }
 
 function draftIds(deps: ServerDeps): string[] {
@@ -172,22 +188,35 @@ export function listTasks(deps: ServerDeps): TaskView[] {
     } catch {
       task = null;
     }
+    const status = task ? task.status : 'draft';
+    const testStatus = task?.testStatus ?? null;
+    const auditVerdict = latestAudit(deps, id)?.verdict ?? null;
+    const sessionAlive = deps.registry.isRunning(id) || pidSessionAlive(deps, id);
+    const derived = stageOf({
+      status,
+      sessionAlive,
+      testStatus,
+      auditVerdict,
+      launchFailed: task ? hasIntent(deps.db, id) : false,
+    });
     return {
       id,
-      status: task ? task.status : 'draft',
+      status,
       branch: task?.branch ?? null,
       base: task?.base ?? brief?.base ?? null,
       commits: task ? commitCount(deps, task) : 0,
-      audit: latestAudit(deps, id)?.verdict ?? null,
+      audit: auditVerdict,
       costUsd: task?.costUsd ?? null,
       durationMs: task?.durationMs ?? null,
       lastActivityAt: task?.lastActivityAt ?? null,
       running: deps.registry.isRunning(id),
       goal: brief?.goal ?? '',
-      testStatus: task?.testStatus ?? null,
+      testStatus,
       testAttempts: task?.testAttempts ?? 0,
       reviewAttempts: task?.reviewAttempts ?? 0,
-      column: boardColumn(task ? task.status : 'draft', task?.testStatus ?? null, sessions.get(id) ?? null),
+      column: boardColumn(status, testStatus, sessions.get(id) ?? null),
+      stage: derived.stage,
+      stageReason: derived.reason,
       confirmed: task ? true : isConfirmed(deps, id),
     };
   });
@@ -273,13 +302,18 @@ export function createApp(deps: ServerDeps): Hono {
       readyToMerge: 0,
       merged: 0,
     };
-    for (const task of tasks) columns[task.column] += 1;
+    const stages: Record<Stage, number> = { person: 0, working: 0, idle: 0 };
+    for (const task of tasks) {
+      columns[task.column] += 1;
+      stages[task.stage] += 1;
+    }
     const budget = budgetVerdict(deps.config.budget, {
       taskCostUsd: 0,
       runCostUsd: deps.runCostUsd ?? 0,
     });
     return c.json({
       columns,
+      stages,
       concurrency: { running: runningCount(deps), max: deps.config.maxConcurrent },
       runCostUsd: deps.runCostUsd ?? 0,
       budget: { ...deps.config.budget, exceeded: budget.exceeded, paused: budget.paused, reasons: budget.reasons },
