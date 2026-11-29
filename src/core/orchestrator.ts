@@ -12,14 +12,14 @@ import { policyOf, snapshotPolicy, type PolicySnapshot } from './policy.ts';
 import { buildAuditArgs, buildDevArgs } from './launcher.ts';
 import { lastRunSegment, parseStreamEvent, runTestCommand, runsSummary } from './runner.ts';
 import { outOfScopePaths } from './scope.ts';
+import { clearIntent } from './intents.ts';
 import {
+  beginLaunch,
   bumpReviewAttempts,
   bumpTestAttempts,
   canTransition,
   getTask,
-  markStarted,
   recordSessionResult,
-  reopenTask,
   recordTestRun,
   setPolicy,
   setSessionId,
@@ -314,14 +314,6 @@ export function startDevSession(
   if (task.status === 'merged' || task.status === 'auditing') {
     throw new Error(`cannot start a dev session for ${input.id}: status is ${task.status}`);
   }
-  if (task.status === 'pass') {
-    // Reopening a passed task invalidates its audit. The merge gate also binds an
-    // audit to a commit, so this is bookkeeping, not the protection itself.
-    reopenTask(deps.db, input.id);
-  } else if (task.status === 'queued' || task.status === 'needs-human' || task.status === 'blocked') {
-    transition(deps.db, input.id, 'running');
-  }
-  markStarted(deps.db, input.id);
 
   // A new session runs under the snapshot frozen at creation. If the config has
   // changed since, the snapshot is replaced (the old value goes into an event) and
@@ -332,6 +324,14 @@ export function startDevSession(
     setPolicy(deps.db, input.id, livePolicy);
     policy = livePolicy;
   }
+
+  // The status change and the launch intent commit together. A crash before the
+  // spawn then leaves an intent recovery can replay, never a task that looks
+  // running with nothing behind it.
+  beginLaunch(deps.db, input.id, {
+    kind: 'dev',
+    policyDigest: getTask(deps.db, input.id).policyDigest,
+  });
 
   // The tasks row freezes the contract at creation; a later brief edit must not
   // change what this task is allowed or tested with.
@@ -372,6 +372,10 @@ export function startDevSession(
     timeoutMs: deps.sessionTimeoutMs ?? policy.sessionTimeoutMinutes * 60_000,
     onExit: (exit) => handleDevExit(deps, frozen, exit, resolveDone),
   });
+  // The intent exists only to cover the gap before the child does. A pid of 0
+  // means the spawn never produced a process; keep the intent so recovery retries
+  // (and its cap eventually abandons it) instead of losing the launch.
+  if (pid > 0) clearIntent(deps.db, input.id, 'dev');
 
   return { pid, done };
 }
@@ -553,11 +557,10 @@ export function startAuditSession(
     return { done };
   }
 
-  if (['running', 'pass', 'needs-human', 'auditing'].includes(task.status)) {
-    if (task.status !== 'auditing') transition(deps.db, input.id, 'auditing');
-  } else {
-    throw new Error(`cannot audit a task in status ${task.status}`);
-  }
+  // Same shape as a dev launch: status change and intent commit together so a
+  // crash before the spawn is recoverable. beginLaunch throws for the statuses
+  // that may not audit (queued, blocked, merged), matching the old gate.
+  beginLaunch(deps.db, input.id, { kind: 'audit', policyDigest: policy.digest });
 
   const diff = gitOrThrow(worktree, 'diff', `${task.base}...HEAD`);
   const resultCandidates = [join(worktree, 'result.md'), join(taskDir, 'result.md')];
@@ -569,7 +572,7 @@ export function startAuditSession(
     resolveDone = resolve;
   });
 
-  spawnSession(deps, {
+  const pid = spawnSession(deps, {
     taskId: input.id,
     kind: 'audit',
     cwd: worktree,
@@ -595,6 +598,7 @@ export function startAuditSession(
     timeoutMs: deps.auditTimeoutMs ?? policy.auditTimeoutMinutes * 60_000,
     onExit: (exit) => handleAuditExit(deps, input, exit, resolveDone, head, policy.digest),
   });
+  if (pid > 0) clearIntent(deps.db, input.id, 'audit');
 
   return { done };
 }

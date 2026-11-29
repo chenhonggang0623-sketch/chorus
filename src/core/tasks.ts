@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { recordIntent, type LaunchKind } from './intents.ts';
 import type { PolicySnapshot } from './policy.ts';
 
 export type TaskStatus =
@@ -226,6 +227,17 @@ export function touchActivity(db: DatabaseSync, id: string): void {
   db.prepare('UPDATE tasks SET last_activity_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
 }
 
+/** Compare-and-set one status change inside an already open transaction. */
+function applyTransition(db: DatabaseSync, id: string, from: TaskStatus, next: TaskStatus): void {
+  const info = db
+    .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?')
+    .run(next, new Date().toISOString(), id, from);
+  // A second process that read the same status cannot silently overwrite this one
+  // (lost update), it fails loudly instead.
+  if (info.changes === 0) throw new Error(`concurrent status change for ${id}; retry`);
+  appendEvent(db, id, `transition:${from}->${next}`);
+}
+
 /**
  * Explicitly reopen a passed task for more work: pass -> needs-human -> running,
  * in one transaction so a failure cannot leave the task half-reopened.
@@ -237,14 +249,8 @@ export function reopenTask(db: DatabaseSync, id: string): Task {
   }
   db.exec('BEGIN IMMEDIATE');
   try {
-    for (const next of ['needs-human', 'running'] as TaskStatus[]) {
-      const from = getTask(db, id).status;
-      const info = db
-        .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?')
-        .run(next, new Date().toISOString(), id, from);
-      if (info.changes === 0) throw new Error(`concurrent status change for ${id}; retry`);
-      appendEvent(db, id, `transition:${from}->${next}`);
-    }
+    applyTransition(db, id, 'pass', 'needs-human');
+    applyTransition(db, id, 'needs-human', 'running');
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -260,13 +266,7 @@ export function transition(db: DatabaseSync, id: string, next: TaskStatus): Task
   }
   db.exec('BEGIN IMMEDIATE');
   try {
-    // Compare-and-set: a second process that read the same status cannot silently
-    // overwrite this one (lost update), it fails loudly instead.
-    const info = db
-      .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?')
-      .run(next, new Date().toISOString(), id, current.status);
-    if (info.changes === 0) throw new Error(`concurrent status change for ${id}; retry`);
-    appendEvent(db, id, `transition:${current.status}->${next}`);
+    applyTransition(db, id, current.status, next);
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -274,3 +274,54 @@ export function transition(db: DatabaseSync, id: string, next: TaskStatus): Task
   }
   return getTask(db, id);
 }
+
+export interface LaunchRecord {
+  kind: LaunchKind;
+  /** The policy identity in force when the session is about to start. */
+  policyDigest: string | null;
+}
+
+/**
+ * Move a task into its working status and record the launch intent in one
+ * transaction. This closes the window between "the task says running" and "a
+ * child exists": a crash after this commit leaves an intent recovery replays,
+ * not a task that looks alive with nothing behind it. The caller clears the
+ * intent once the child is spawned.
+ */
+export function beginLaunch(db: DatabaseSync, id: string, launch: LaunchRecord): Task {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    let status = getTask(db, id).status;
+    if (launch.kind === 'dev') {
+      // Reopening a passed task invalidates its audit; the merge gate still binds
+      // an audit to a commit, so this is bookkeeping.
+      if (status === 'pass') {
+        applyTransition(db, id, 'pass', 'needs-human');
+        status = 'needs-human';
+      }
+      if (status !== 'running') {
+        if (!canTransition(status, 'running')) {
+          throw new Error(`cannot start a dev session for ${id}: status is ${status}`);
+        }
+        applyTransition(db, id, status, 'running');
+      }
+    } else if (status !== 'auditing') {
+      if (!canTransition(status, 'auditing')) {
+        throw new Error(`cannot audit a task in status ${status}`);
+      }
+      applyTransition(db, id, status, 'auditing');
+    }
+    const now = new Date().toISOString();
+    db.prepare(
+      'UPDATE tasks SET started_at = COALESCE(started_at, ?), last_activity_at = ?, updated_at = ? WHERE id = ?',
+    ).run(now, now, now, id);
+    appendEvent(db, id, 'session:started');
+    recordIntent(db, { taskId: id, kind: launch.kind, policyDigest: launch.policyDigest, createdAt: now });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return getTask(db, id);
+}
+

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
-import { money, statusLabel, testLabel, testTone, verdictLabel } from '../labels';
+import { money, stageLabel, stageTone, statusLabel, testLabel, testTone, verdictLabel } from '../labels';
 import type { Draft, TaskView } from '../types';
 
 interface Props {
@@ -40,6 +40,7 @@ function Card({
 }) {
   const attention = task.status === 'needs-human' || task.status === 'blocked';
   const tone = testTone(task.testStatus);
+  const derived = stageTone(task.stage);
   return (
     <div className={`card enter mb-2 p-3 ${attention ? 'card-attention' : ''}`}>
       <div className="flex items-start gap-2.5">
@@ -72,6 +73,12 @@ function Card({
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         <span className={`pill ${attention ? 'pill-bad' : task.status === 'draft' && !task.confirmed ? '' : 'pill-accent'}`}>
           {task.status === 'draft' ? (task.confirmed ? '任务书' : '草稿') : statusLabel(task.status)}
+        </span>
+        <span
+          className={`pill ${derived === 'ok' ? 'pill-ok' : derived === 'bad' ? 'pill-bad' : ''}`}
+          title={task.stageReason}
+        >
+          {stageLabel(task.stage)}
         </span>
         <span className={`pill ${tone === 'ok' ? 'pill-ok' : tone === 'bad' ? 'pill-bad' : ''}`}>
           {testLabel(task.testStatus, task.testAttempts)}

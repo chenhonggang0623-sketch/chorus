@@ -27,11 +27,15 @@ export interface TaskView {
   testAttempts: number;
   reviewAttempts: number;
   column: Column;
+  /** Derived by the server: what the task needs now. */
+  stage: 'person' | 'working' | 'idle';
+  stageReason: string;
   confirmed: boolean;
 }
 
 export interface Overview {
   columns: Record<Column, number>;
+  stages: Record<'person' | 'working' | 'idle', number>;
   concurrency: { running: number; max: number };
   runCostUsd: number;
   budget: {
