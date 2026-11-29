@@ -127,8 +127,9 @@ prompt、无界保留、强绑运行时、模型做 Eval 四条，理由见原�
 - 审计意图一律转人工，不自动续跑；对无人值守的长任务这意味着要人工再点一次审计。
 - `stageOf` 的 `sessionAlive` 对“外部机器上的会话”无从得知，只能靠本机 `session.pid`；跨机场景
   仍可能把外部会话的任务报成 `idle`。
-- `awaiting-audit` 归为 `idle`：看板会显示“空闲”而非“待人”，因为触发审计是显式动作；若希望
-  它进待办，需要改规则并同步 web 文案。
+- `awaiting-audit` 归为 `person`：测试已绿、会话已退、等人工点审计，这条树不会自己往前走。
+  `awaiting-merge` 仍为 `idle`——但它只在 `status=running` 且已有一轮 PASS 审计时可达，正常路径
+  会先落到 `person/ready-to-merge`。
 # 结构第三轮：status 收窄为 open/ended
 日期：2026-11-29 · 分支：`feat/phase3-narrow-status`
 本轮做 M-6 第二步：`tasks.status` 只存 `open` / `ended`，七个旧取值全部改为派生量。只收窄

@@ -116,9 +116,11 @@ export function stageOf(view: StageView): StageResult {
   if (view.launchFailed) return { stage: 'idle', reason: 'stalled:launch-failed' };
   if (status === 'auditing') return { stage: 'idle', reason: 'stalled:audit' };
   if (view.testStatus === 'pass') {
+    // A green tree with no session is waiting on a person: someone has to start the
+    // audit (or the merge). Neither happens on its own, so this is not idle.
     return view.auditVerdict === 'PASS'
       ? { stage: 'idle', reason: 'awaiting-merge' }
-      : { stage: 'idle', reason: 'awaiting-audit' };
+      : { stage: 'person', reason: 'awaiting-audit' };
   }
   return { stage: 'idle', reason: 'stalled' };
 }
