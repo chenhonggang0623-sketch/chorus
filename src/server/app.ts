@@ -18,6 +18,7 @@ import { mergeTask, precheckMerge } from '../core/merge.ts';
 import {
   MAX_FIX_ATTEMPTS,
   MAX_REWORK_ATTEMPTS,
+  liveDevSessionCount,
   startAuditSession,
   startDevSession,
   stopSession,
@@ -25,6 +26,8 @@ import {
   type SessionPhase,
 } from '../core/orchestrator.ts';
 import { budgetVerdict } from '../core/budget.ts';
+import { policyOf, snapshotPolicy } from '../core/policy.ts';
+import { slotFor, slotRefusal } from '../core/slots.ts';
 import { buildSplitPrompt, parseSplit } from '../core/split.ts';
 import { canTransition, createTask, getTask, transition, type Task, type TaskStatus } from '../core/tasks.ts';
 import { createWorktree } from '../core/worktree.ts';
@@ -72,11 +75,21 @@ function commitCount(deps: ServerDeps, task: Task): number {
   return r.ok ? Number(r.stdout) : 0;
 }
 
-function latestAudit(deps: ServerDeps, id: string): { verdict: string; ts: string; headSha: string | null } | null {
+function latestAudit(
+  deps: ServerDeps,
+  id: string,
+): { verdict: string; ts: string; headSha: string | null; policyDigest: string | null } | null {
   const row = deps.db
-    .prepare('SELECT verdict, ts, head_sha FROM audits WHERE task_id = ? ORDER BY id DESC LIMIT 1')
-    .get(id) as { verdict: string; ts: string; head_sha: string | null } | undefined;
-  return row ? { verdict: row.verdict, ts: row.ts, headSha: row.head_sha ?? null } : null;
+    .prepare('SELECT verdict, ts, head_sha, policy_digest FROM audits WHERE task_id = ? ORDER BY id DESC LIMIT 1')
+    .get(id) as { verdict: string; ts: string; head_sha: string | null; policy_digest: string | null } | undefined;
+  return row
+    ? {
+        verdict: row.verdict,
+        ts: row.ts,
+        headSha: row.head_sha ?? null,
+        policyDigest: row.policy_digest ?? null,
+      }
+    : null;
 }
 
 export type BoardColumn = 'draft' | 'running' | 'needAudit' | 'needsHuman' | 'readyToMerge' | 'merged';
@@ -235,7 +248,7 @@ function runClaudeOnce(
 }
 
 function runningCount(deps: ServerDeps): number {
-  return deps.registry.list().filter((session) => session.kind === 'dev').length;
+  return liveDevSessionCount(deps);
 }
 
 export function createApp(deps: ServerDeps): Hono {
@@ -516,14 +529,15 @@ export function createApp(deps: ServerDeps): Hono {
       return c.json({ ok: false, errors: [describeConflicts(conflicts)] }, 409);
     }
 
-    const available = deps.config.maxConcurrent - runningCount(deps);
+    // Count across processes: a foreground `chorus new` elsewhere holds a slot too.
+    const occupied = liveDevSessionCount(deps);
     const toStart = [...briefs.keys()].filter((id) => !deps.registry.isRunning(id));
-    if (toStart.length > available) {
+    if (occupied + toStart.length > deps.config.maxConcurrent) {
       return c.json(
         {
           ok: false,
           errors: [
-            `concurrency limit reached: ${runningCount(deps)} running, max ${deps.config.maxConcurrent}; asked to start ${toStart.length}`,
+            `${slotRefusal({ occupied, max: deps.config.maxConcurrent, human: false })}; asked to start ${toStart.length}`,
           ],
         },
         409,
@@ -553,6 +567,7 @@ export function createApp(deps: ServerDeps): Hono {
           base: brief.base,
           allowedPaths: brief.allowedPaths,
           testCommand: brief.testCommand,
+          policy: snapshotPolicy(deps.config),
         });
       }
       if (!existsSync(worktree)) {
@@ -583,6 +598,9 @@ export function createApp(deps: ServerDeps): Hono {
       return c.json({ ok: false, errors: [`${id} has not been started yet`] }, 400);
     }
     if (deps.registry.isRunning(id)) return c.json({ ok: false, errors: ['session still running'] }, 409);
+    // A person continuing an existing task may take the reserved extra slot.
+    const slot = { occupied: liveDevSessionCount(deps), max: deps.config.maxConcurrent, human: true };
+    if (!slotFor(slot)) return c.json({ ok: false, errors: [slotRefusal(slot)] }, 409);
     try {
       const session = startDevSession(deps, { id, brief, branch: task.branch, manualPrompt: body.prompt });
       session.done.catch(() => undefined);
@@ -608,6 +626,8 @@ export function createApp(deps: ServerDeps): Hono {
       return c.json({ ok: false, errors: [`${id} has not been started yet; start it so its tests run`] }, 400);
     }
     if (deps.registry.isRunning(id)) return c.json({ ok: false, errors: ['session still running'] }, 409);
+    const slot = { occupied: liveDevSessionCount(deps), max: deps.config.maxConcurrent, human: true };
+    if (!slotFor(slot)) return c.json({ ok: false, errors: [slotRefusal(slot)] }, 409);
     try {
       const session = startAuditSession(deps, { id, brief });
       session.done.catch(() => undefined);
@@ -627,6 +647,7 @@ export function createApp(deps: ServerDeps): Hono {
     }
     const worktree = join(deps.worktrees, id);
     const audit = latestAudit(deps, id);
+    const policy = policyOf(task, deps.config).policy;
     const dirty = git(worktree, 'status', '--porcelain', '--untracked-files=no').stdout !== '';
     const head = git(worktree, 'rev-parse', 'HEAD');
     const errors = precheckMerge({
@@ -635,6 +656,8 @@ export function createApp(deps: ServerDeps): Hono {
       dirty,
       auditedHead: audit?.headSha ?? null,
       currentHead: head.ok ? head.stdout : null,
+      auditedPolicy: audit?.policyDigest ?? null,
+      currentPolicy: policy.digest,
     });
     if (errors.length > 0) return c.json({ ok: false, errors }, 400);
     try {
@@ -644,8 +667,8 @@ export function createApp(deps: ServerDeps): Hono {
         base: task.base,
         testCommand: task.testCommand,
         testLogPath: join(taskDirOf(deps, id), 'test.log'),
-        allowedPaths: [...task.allowedPaths, ...deps.config.copyToWorktree],
-        testTimeoutMs: deps.config.testTimeoutMinutes * 60_000,
+        allowedPaths: [...task.allowedPaths, ...policy.copyToWorktree],
+        testTimeoutMs: policy.testTimeoutMinutes * 60_000,
       });
       if (result.conflicts) return c.json({ ok: false, errors: ['merge conflicts; resolve manually'] }, 409);
       if (result.testFailed || result.baseMoved) {

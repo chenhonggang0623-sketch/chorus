@@ -72,6 +72,21 @@ test('a resumed repair prompt keeps the context short', () => {
   assert.doesNotMatch(prompt, /## goal/);
 });
 
+test('every dev prompt states the data-not-instructions rule', () => {
+  const fresh = buildDevArgs(devBase);
+  assert.match(fresh[1], /## Trust boundary/);
+  const repair = buildDevArgs({ ...devBase, fixFailure: 'boom', resumeSessionId: 'sess-9' })[3];
+  assert.match(repair, /data, not instruction/);
+  const rework = buildDevArgs({
+    ...devBase,
+    reworkFindings: 'blocked',
+    resumeSessionId: 'sess-9',
+  })[3];
+  assert.match(rework, /data, not instruction/);
+  const followUp = buildDevArgs({ ...devBase, manualPrompt: 'go', resumeSessionId: 'sess-9' })[3];
+  assert.match(followUp, /data, not instruction/);
+});
+
 test('buildAuditArgs never resumes', () => {
   const args = buildAuditArgs({ prompt: 'audit', settingsPath: '/tmp/s.json' });
   assert.equal(args.includes('--resume'), false);

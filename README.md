@@ -150,7 +150,8 @@ needs-human → running | auditing | merged（人工处置后重跑）
 - `model` 原样传给 `claude --model`，取值由你的模型路由决定；留空用 CLI 默认。
 - `effort` 用于开发会话与 `resume`，`auditEffort` 用于审计会话。合法值 `low|medium|high|xhigh|max`，非法值被忽略并退回默认，不会让启动失败。
 - `permissionMode` 默认 `bypassPermissions`：headless 会话没人能回答权限弹窗。deny 规则仍然生效——`git push`、`git reset --hard`、`rm -rf` 照样被拦。改成 `acceptEdits` 可恢复保守模式。
-- `maxConcurrent`：同批启动上限，顶栏显示为 `运行中/上限`，超出整批拒绝。
+- `maxConcurrent`：并发上限。`chorus serve` 与前台 `chorus new` 都会检查，跨进程计数（别的终端里的会话也算占位）；人工 `resume` 与手动 `audit` 保留一个额外槽，新活抢不走人的位置。
+- 任务级参数在**创建时冻结**：`model`、`effort`、`auditEffort`、`permissionMode`、`copyToWorktree`、三个超时、`budget.perTaskUsd`、`budget.onExceed` 进入任务快照（`tasks.policy_json` / `policy_digest`）。之后改 config 不影响已有任务；下一次新会话按当前 config 重新冻结并写 `policy:replaced` 事件，旧审计随之失效，合并门禁要求审计与任务策略一致。部署参数 `maxConcurrent`、`split`、`budget.perRunUsd` 仍然实时读取。
 - `budget.onExceed`：`warn` 只提示；`pause` 超限后不再自动起修复/返工会话（人工启动不受限）。
 - `copyToWorktree`：把仓库根下这些 **untracked 项目配置**复制进 worktree，让项目级 skills、本地 settings、项目 MCP 与主检出行为一致。`.claude/worktrees` 与 `.git` 永远不复制。
 
