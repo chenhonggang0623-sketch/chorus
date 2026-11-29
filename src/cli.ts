@@ -16,7 +16,7 @@ import {
 import { openDb } from './core/db.ts';
 import { hasIntent } from './core/intents.ts';
 import { stageOf } from './core/stage.ts';
-import { createTask, getTask, transition, type TaskStatus } from './core/tasks.ts';
+import { createTask, getTask, transition, type Task } from './core/tasks.ts';
 import { parseBrief, validateBrief } from './core/brief.ts';
 import { hasConfirmMarker, setConfirmMarker } from './core/confirm.ts';
 import { createWorktree } from './core/worktree.ts';
@@ -203,32 +203,30 @@ async function cmdNew(id: string | undefined, flags: string[] = []): Promise<voi
 function cmdStatus(report: boolean): void {
   const { paths } = setup();
   const db = openDb(paths.db);
-  const rows = db
-    .prepare('SELECT id, status, branch, session_id, test_status FROM tasks ORDER BY id')
-    .all() as unknown as Array<{
-    id: string;
-    status: string;
-    branch: string;
-    session_id: string | null;
-    test_status: 'pass' | 'fail' | null;
-  }>;
+  const rows = db.prepare('SELECT id FROM tasks ORDER BY id').all() as Array<{ id: string }>;
   if (rows.length === 0) {
     console.log('no tasks');
     return;
   }
   console.log('ID\tSTATUS\tSTAGE\tBRANCH\tAUDIT\tSESSION');
   for (const row of rows) {
+    let task: Task;
+    try {
+      task = getTask(db, row.id);
+    } catch {
+      continue;
+    }
     const audit = lastAudit(db, row.id);
     // Same derivation the API and the board read, so the CLI cannot disagree.
     const stage = stageOf({
-      status: row.status as TaskStatus,
+      status: task.status,
       sessionAlive: pidSessionAlive(paths, row.id),
-      testStatus: row.test_status,
+      testStatus: task.testStatus,
       auditVerdict: audit?.verdict ?? null,
       launchFailed: hasIntent(db, row.id),
     });
     console.log(
-      `${row.id}\t${row.status}\t${stage.stage}\t${row.branch}\t${audit?.verdict ?? '-'}\t${row.session_id ?? '-'}`,
+      `${task.id}\t${task.status}\t${stage.stage}\t${task.branch}\t${audit?.verdict ?? '-'}\t${task.sessionId ?? '-'}`,
     );
   }
   if (report) {
