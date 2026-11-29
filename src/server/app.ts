@@ -29,7 +29,15 @@ import { budgetVerdict } from '../core/budget.ts';
 import { policyOf, snapshotPolicy } from '../core/policy.ts';
 import { slotFor, slotRefusal } from '../core/slots.ts';
 import { buildSplitPrompt, parseSplit } from '../core/split.ts';
-import { canTransition, createTask, getTask, transition, type Task, type TaskStatus } from '../core/tasks.ts';
+import {
+  canTransition,
+  createTask,
+  getTask,
+  transition,
+  type Task,
+  type TaskState,
+  type TaskStatus,
+} from '../core/tasks.ts';
 import { hasIntent } from '../core/intents.ts';
 import { stageOf, type Stage } from '../core/stage.ts';
 import { createWorktree } from '../core/worktree.ts';
@@ -116,11 +124,21 @@ export function boardColumn(
 
 /** Allowed paths of tasks that still own a branch; new tasks must not overlap them. */
 function activeScopes(deps: ServerDeps, exclude: string[]): Array<{ id: string; allowedPaths: string[] }> {
+  // Storage only says open/ended; the overlap rule still looks at the derived
+  // status so blocked and needs-human tasks keep their paths out of the way.
   const rows = deps.db
-    .prepare("SELECT id, allowed_paths FROM tasks WHERE status IN ('queued', 'running', 'auditing', 'pass')")
+    .prepare("SELECT id, allowed_paths FROM tasks WHERE status = 'open'")
     .all() as Array<{ id: string; allowed_paths: string }>;
   return rows
     .filter((row) => !exclude.includes(row.id))
+    .filter((row) => {
+      try {
+        const status = getTask(deps.db, row.id).status;
+        return status === 'queued' || status === 'pass' || STATUS_ORDER.includes(status);
+      } catch {
+        return false;
+      }
+    })
     .flatMap((row) => {
       try {
         const allowedPaths = JSON.parse(row.allowed_paths) as unknown;
@@ -135,7 +153,10 @@ function activeScopes(deps: ServerDeps, exclude: string[]): Array<{ id: string; 
 
 export interface TaskView {
   id: string;
+  /** Derived legacy status, unchanged for the web client. */
   status: TaskStatus | 'draft';
+  /** The narrowed stored value, added for callers that want the durable state. */
+  state: TaskState | null;
   branch: string | null;
   base: string | null;
   commits: number;
@@ -202,6 +223,7 @@ export function listTasks(deps: ServerDeps): TaskView[] {
     return {
       id,
       status,
+      state: task?.state ?? null,
       branch: task?.branch ?? null,
       base: task?.base ?? brief?.base ?? null,
       commits: task ? commitCount(deps, task) : 0,
@@ -481,6 +503,7 @@ export function createApp(deps: ServerDeps): Hono {
       brief,
       task,
       status: task ? task.status : 'draft',
+      state: task?.state ?? null,
       confirmed: task ? true : isConfirmed(deps, id),
       running: deps.registry.isRunning(id),
       audit: latestAudit(deps, id),

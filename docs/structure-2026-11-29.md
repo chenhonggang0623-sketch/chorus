@@ -129,3 +129,68 @@ prompt、无界保留、强绑运行时、模型做 Eval 四条，理由见原�
   仍可能把外部会话的任务报成 `idle`。
 - `awaiting-audit` 归为 `idle`：看板会显示“空闲”而非“待人”，因为触发审计是显式动作；若希望
   它进待办，需要改规则并同步 web 文案。
+# 结构第三轮：status 收窄为 open/ended
+日期：2026-11-29 · 分支：`feat/phase3-narrow-status`
+本轮做 M-6 第二步：`tasks.status` 只存 `open` / `ended`，七个旧取值全部改为派生量。只收窄
+存储，`/api/tasks`、`/api/tasks/:id`、`chorus status` 与 web 仍读旧词汇，前端一行未改。
+## 决策
+| # | 决策 |
+| --- | --- |
+| D18 | `tasks.status` 只写 `open` 或 `ended`；`merged` 写 `ended`，其余旧值写 `open`。列不重建，沿用 TEXT |
+| D19 | 旧词汇由纯函数 `legacyStatusOf(view)` 派生。判定顺序固定、第一条命中即答案，输入组合全覆盖 |
+| D20 | 派生以 `transition:<from>-><to>` 事件为准：旧状态机每次迁移都写一条，重放最新一条即可精确还原收窄前的存储值。事实字段（会话、测试、审计、意图）只用于没有迁移事件的兜底行 |
+| D21 | `transition()` 的调用点与目标值不变，仍写 `transition:<from>-><to>` 旧词汇事件；校验改为对**派生**状态做，等价于原 `TRANSITIONS` 边 |
+| D22 | 并发保护改为在 `BEGIN IMMEDIATE` 内重读派生状态并与调用方读到的 `from` 比较；同存储值的迁移（如 `running->auditing`）也不会丢失更新检测 |
+| D23 | `Task.status` 是派生值，`Task.state` 是存储值；`TaskRow.status` 类型收窄为 `TaskState`。API 另加 `state`，旧 `status` 字段不变 |
+| D24 | 迁移在每次 `openDb` 执行，`WHERE status NOT IN ('open','ended')` 保证幂等；旧事件不改写，历史仍可读 |
+## 映射表
+| 旧值 | 存储值 | 派生来源 |
+| --- | --- | --- |
+| `queued` | `open` | 只有 `created` 事件，无迁移事件 |
+| `running` | `open` | 最新迁移事件目标为 `running` |
+| `auditing` | `open` | 最新迁移事件目标为 `auditing` |
+| `pass` | `open` | 最新迁移事件目标为 `pass`（审计 PASS 且未合并） |
+| `blocked` | `open` | 最新迁移事件目标为 `blocked`（最新审计 BLOCK） |
+| `needs-human` | `open` | 最新迁移事件目标为 `needs-human`（失败、超时、耗尽、恢复放弃等） |
+| `merged` | `ended` | 存储为 `ended`，或最新迁移事件目标为 `merged` |
+## 派生规则（`legacyStatusOf`，自上而下第一条命中）
+1. `state === 'ended'` → `merged`。
+2. 最新迁移事件目标为 `merged` → `merged`（容忍手工把行留在 `open`）。
+3. 有最新迁移事件 → 直接返回该事件目标。
+4. 无迁移事件时按事实兜底：活会话（审计会话 → `auditing`，否则 `running`）→ 未完成的启动意图
+   `needs-human` → 最新审计 `PASS` → `pass` → 最新审计 `BLOCK` → `blocked` → 测试通过 →
+   `running` → 其余 `queued`。
+## 实现
+- `src/core/stage.ts`：`TaskState` 只在类型上从 `tasks.ts` 引入；新增 `LegacyStatusView`、
+  `legacyStatusOf`、`isTaskStatus`。`stageOf` 未改。
+- `src/core/tasks.ts`：`TaskStatus` 保留为派生词汇，新增 `TaskState`；`Task.status` 派生、
+  `Task.state` 存储；`getTask` 读最新迁移事件与最新审计后派生；`applyTransition` 写
+  `stateOfStatus(next)` 并保留旧词汇事件；`createTask` 写 `open`；`reopenTask` 路径不变。
+- `src/core/db.ts`：`backfillTaskStatus`，`merged → ended`，其余 `→ open`，随每次打开执行。
+- `src/server/app.ts`：`listTasks` / 任务详情增加 `state`，`status` 仍为派生；`activeScopes`
+  先取 `status = 'open'` 再按派生状态过滤，仍只把 `queued/running/auditing/pass` 视为占用。
+- `src/server/recovery.ts`：`reconcileTasks` 从 `open` 行中筛出派生 `running/auditing`。
+- `src/core/orchestrator.ts`：`stopSession` 改读派生状态。
+- `src/cli.ts`：`status` 逐行 `getTask` 取派生状态；`merge` / `resume` / `audit` 的守卫继续读
+  `Task.status`，行为不变。
+## 验收
+| 指标 | 测法 |
+| --- | --- |
+| 派生函数穷举且单值 | `test/status.test.ts`：2 存储态 × 8 迁移目标 × 2 会话态 × 3 会话类型 × 3 测试态 × 3 审计结论 × 2 意图标志，断言落在七值之一、纯函数稳定 |
+| 收窄前后语义等价 | 同文件：七个旧状态各自沿合法路径迁移，断言派生值等于目标、存储只出现 `open/ended`；并断言“最新迁移目标优先于过期事实” |
+| 迁移回填与幂等 | 同文件：造含七个旧值的库，重开断言 `merged→ended`、其余 `open`；把一行手工改成 `ended` 再重开，断言不被改写 |
+| 既有行为不回归 | `npm test` 全 193 用例通过；仅 `test/cli.test.ts` 与 `test/server.test.ts` 的测试夹具从“直接改 status”改为走 `transition()` 并断言 `open` + 迁移事件 |
+`npm test`：193 用例全绿；`npx tsc --noEmit` 干净。
+## 兼容层何时可以删
+- 删除条件：web 与所有外部调用方只读 `state` + `stage`，不再消费 `status` 的七个旧值；
+  `chorus status` 改为打印 `state`/`stage`；没有脚本按 `transition:` 事件文本做解析。
+- 满足后，`legacyStatusOf`、`Task.status`、`isTaskStatus` 可以从读路径移除；`tasks.status`
+  列可改名为 `state` 或直接以 `state` 语义保留。历史 `transition:*` 事件仍保留，供追溯。
+## 残余风险
+- 派生质量依赖迁移事件完整。绕过 `transition()` 直接写 `tasks.status` 的行没有新事件，只能靠
+  事实兜底；`normalizeState` 把任何非 `ended` 的值当 `open`，不会误判终态。
+- `merged` 不可逆：收窄后没有“重新打开已合并任务”的路径，与旧 `TRANSITIONS.merged = []` 一致。
+- 事件表继续无界增长；每次 `getTask` 多两次查询（最新迁移事件、最新审计），任务量大时需要
+  索引或缓存，当前规模可接受。
+- 同存储值的迁移（`open → open`）不再由列值本身区分，并发检测依赖事务内重读；跨进程写仍由
+  SQLite 的 `BEGIN IMMEDIATE` 串行化，但绕过本模块的写入不受保护。

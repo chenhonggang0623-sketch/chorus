@@ -1,7 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { recordIntent, type LaunchKind } from './intents.ts';
 import type { PolicySnapshot } from './policy.ts';
+import { isTaskStatus, legacyStatusOf } from './stage.ts';
 
+/**
+ * The legacy seven-value vocabulary. It is no longer stored: it is derived from the
+ * narrowed `TaskState` plus the append-only transition events, and kept stable for
+ * the API, the CLI and the web.
+ */
 export type TaskStatus =
   | 'queued'
   | 'running'
@@ -11,11 +17,17 @@ export type TaskStatus =
   | 'blocked'
   | 'merged';
 
+/** What the `tasks.status` column stores now: open until a merge lands, then ended. */
+export type TaskState = 'open' | 'ended';
+
 export interface Task {
   id: string;
   branch: string;
   base: string;
+  /** Derived legacy status, for API/CLI/web compatibility. Never stored. */
   status: TaskStatus;
+  /** What is actually stored: `open`, or `ended` once the merge landed. */
+  state: TaskState;
   allowedPaths: string[];
   testCommand: string;
   sessionId: string | null;
@@ -63,7 +75,7 @@ interface TaskRow {
   id: string;
   branch: string;
   base: string;
-  status: TaskStatus;
+  status: TaskState;
   allowed_paths: string;
   test_command: string;
   session_id: string | null;
@@ -80,12 +92,48 @@ interface TaskRow {
   updated_at: string;
 }
 
-function rowToTask(row: TaskRow): Task {
+/**
+ * A row written before the narrowing (or hand-edited) may still hold a legacy
+ * value. Anything but `ended` is open; the migration rewrites the column, and this
+ * keeps a stray write from looking terminal.
+ */
+function normalizeState(value: string): TaskState {
+  return value === 'ended' || value === 'merged' ? 'ended' : 'open';
+}
+
+/** Target of the newest status-bearing event; `created` counts as `queued`. */
+function lastTransitionOf(db: DatabaseSync, id: string): TaskStatus | null {
+  const row = db
+    .prepare(
+      "SELECT type FROM events WHERE task_id = ? AND (type = 'created' OR type LIKE 'transition:%') ORDER BY id DESC LIMIT 1",
+    )
+    .get(id) as { type: string } | undefined;
+  if (!row) return null;
+  if (row.type === 'created') return 'queued';
+  const match = /^transition:(.+)->(.+)$/.exec(row.type);
+  const target = match?.[2] ?? '';
+  return isTaskStatus(target) ? target : null;
+}
+
+function deriveStatus(db: DatabaseSync, row: TaskRow): TaskStatus {
+  const audit = db
+    .prepare('SELECT verdict FROM audits WHERE task_id = ? ORDER BY id DESC LIMIT 1')
+    .get(row.id) as { verdict: string } | undefined;
+  return legacyStatusOf({
+    state: normalizeState(row.status),
+    lastTransition: lastTransitionOf(db, row.id),
+    testStatus: row.test_status ?? null,
+    auditVerdict: audit?.verdict ?? null,
+  });
+}
+
+function rowToTask(db: DatabaseSync, row: TaskRow): Task {
   return {
     id: row.id,
     branch: row.branch,
     base: row.base,
-    status: row.status,
+    status: deriveStatus(db, row),
+    state: normalizeState(row.status),
     allowedPaths: JSON.parse(row.allowed_paths) as string[],
     testCommand: row.test_command,
     sessionId: row.session_id,
@@ -124,7 +172,7 @@ export function createTask(db: DatabaseSync, input: NewTask): Task {
       input.id,
       input.branch,
       input.base,
-      'queued',
+      'open',
       JSON.stringify(input.allowedPaths),
       input.testCommand,
       null,
@@ -149,7 +197,7 @@ export function createTask(db: DatabaseSync, input: NewTask): Task {
 export function getTask(db: DatabaseSync, id: string): Task {
   const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as TaskRow | undefined;
   if (!row) throw new Error(`task not found: ${id}`);
-  return rowToTask(row);
+  return rowToTask(db, row);
 }
 
 /**
@@ -227,14 +275,27 @@ export function touchActivity(db: DatabaseSync, id: string): void {
   db.prepare('UPDATE tasks SET last_activity_at = ?, updated_at = ? WHERE id = ?').run(now, now, id);
 }
 
-/** Compare-and-set one status change inside an already open transaction. */
+function stateOfStatus(status: TaskStatus): TaskState {
+  return status === 'merged' ? 'ended' : 'open';
+}
+
+/**
+ * Apply one status change inside an already open `BEGIN IMMEDIATE` transaction.
+ * The stored column only carries open/ended; the event keeps the legacy from->to
+ * pair so history stays readable and the derived status stays replayable.
+ *
+ * The guard re-reads the derived status under the write lock. Two processes that
+ * read the same status cannot both commit the move: the second sees a different
+ * derived status and fails loudly instead of silently overwriting (lost update).
+ */
 function applyTransition(db: DatabaseSync, id: string, from: TaskStatus, next: TaskStatus): void {
-  const info = db
-    .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?')
-    .run(next, new Date().toISOString(), id, from);
-  // A second process that read the same status cannot silently overwrite this one
-  // (lost update), it fails loudly instead.
-  if (info.changes === 0) throw new Error(`concurrent status change for ${id}; retry`);
+  const actual = getTask(db, id).status;
+  if (actual !== from) throw new Error(`concurrent status change for ${id}; retry`);
+  db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(
+    stateOfStatus(next),
+    new Date().toISOString(),
+    id,
+  );
   appendEvent(db, id, `transition:${from}->${next}`);
 }
 

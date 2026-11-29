@@ -20,6 +20,23 @@ function migrate(db: DatabaseSync): void {
     const existing = new Set(columns.map((c) => c.name));
     if (!existing.has(migration.column)) db.exec(migration.sql);
   }
+  backfillTaskStatus(db);
+}
+
+/**
+ * Narrow `tasks.status` to open/ended. A merged task ended; every other legacy
+ * value was an in-flight pipeline step and stays open (the derived status is
+ * rebuilt from the `transition:*` events, which are left untouched).
+ *
+ * Idempotent: the WHERE clause skips rows that already hold a narrowed value, so
+ * running this on every open costs one no-op UPDATE and cannot corrupt a second run.
+ */
+function backfillTaskStatus(db: DatabaseSync): void {
+  db.exec(`
+    UPDATE tasks
+       SET status = CASE WHEN status = 'merged' THEN 'ended' ELSE 'open' END
+     WHERE status NOT IN ('open', 'ended')
+  `);
 }
 
 export function openDb(path: string): DatabaseSync {
