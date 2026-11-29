@@ -2,7 +2,13 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { parseBrief } from '../core/brief.ts';
-import { handleAuditExit, handleDevExit, type SessionKind } from '../core/orchestrator.ts';
+import {
+  MAX_LAUNCH_ATTEMPTS,
+  bumpIntentAttempts,
+  clearIntent,
+  listIntents,
+} from '../core/intents.ts';
+import { handleAuditExit, handleDevExit, startDevSession, type SessionKind } from '../core/orchestrator.ts';
 import { appendEvent, canTransition, getTask, transition } from '../core/tasks.ts';
 import type { ServerDeps } from './app.ts';
 import { isAlive } from './pidfile.ts';
@@ -100,6 +106,66 @@ export function reconcileTasks(deps: ServerDeps): Orphan[] {
     });
   }
   return orphans;
+}
+
+/**
+ * Replay the launch intents a killed process left behind. An intent means the task
+ * moved to its working status but the child was never spawned (or its pid was never
+ * recorded). Replaying re-runs the launch; the attempt counter moves before the
+ * spawn, so a launch that keeps crashing is abandoned to needs-human instead of
+ * looping forever. Audit launches are not replayed: an audit needs the diff and a
+ * fresh test run rebuilt around it, so a human decides rather than automate a
+ * possibly stale judgment.
+ *
+ * Runs after reconcileTasks, which has already handled any child that does exist.
+ */
+export function replayLaunchIntents(deps: ServerDeps): void {
+  for (const intent of listIntents(deps.db)) {
+    const { taskId, kind } = intent;
+    // A session is already tracked for this task (adopted, or started by a
+    // foreground CLI since the intent was written): the intent is stale.
+    if (deps.registry.isRunning(taskId)) {
+      clearIntent(deps.db, taskId, kind);
+      appendEvent(deps.db, taskId, 'launch:stale', { kind });
+      continue;
+    }
+    if (intent.attempts >= MAX_LAUNCH_ATTEMPTS) {
+      needsHuman(deps, taskId, 'launch:abandoned');
+      clearIntent(deps.db, taskId, kind);
+      continue;
+    }
+    if (kind === 'audit') {
+      needsHuman(deps, taskId, 'launch:audit-abandoned');
+      clearIntent(deps.db, taskId, kind);
+      continue;
+    }
+
+    const briefPath = join(deps.taskDir, taskId, 'brief.md');
+    if (!existsSync(briefPath)) {
+      needsHuman(deps, taskId, 'launch:no-brief');
+      clearIntent(deps.db, taskId, kind);
+      continue;
+    }
+
+    // Count before spawning: a crash during this very replay must still move the
+    // counter, or the next startup would retry forever.
+    const attempt = bumpIntentAttempts(deps.db, taskId, kind);
+    try {
+      const row = getTask(deps.db, taskId);
+      const brief = parseBrief(readFileSync(briefPath, 'utf8'));
+      const { pid } = startDevSession(deps, { id: taskId, brief, branch: row.branch });
+      if (pid > 0) {
+        clearIntent(deps.db, taskId, kind);
+        appendEvent(deps.db, taskId, 'launch:replayed', { attempt });
+      } else {
+        appendEvent(deps.db, taskId, 'launch:replay-failed', { attempt });
+      }
+    } catch (err) {
+      needsHuman(deps, taskId, 'launch:abandoned');
+      clearIntent(deps.db, taskId, kind);
+      appendEvent(deps.db, taskId, 'launch:replay-error', { attempt, error: (err as Error).message });
+    }
+  }
 }
 
 /** Re-run the exit pipeline for an adopted session whose process has ended. */

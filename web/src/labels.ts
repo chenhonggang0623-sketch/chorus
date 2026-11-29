@@ -13,6 +13,22 @@ export function statusLabel(status: string): string {
   return STATUS_LABEL[status] ?? status;
 }
 
+export const STAGE_LABEL: Record<string, string> = {
+  person: '待人',
+  working: '运行中',
+  idle: '空闲',
+};
+
+export function stageLabel(stage: string): string {
+  return STAGE_LABEL[stage] ?? stage;
+}
+
+export function stageTone(stage: string): 'ok' | 'bad' | 'plain' {
+  if (stage === 'working') return 'ok';
+  if (stage === 'person') return 'bad';
+  return 'plain';
+}
+
 export function testLabel(status: 'pass' | 'fail' | null, attempts: number): string {
   if (status === 'pass') return '测试通过';
   if (status === 'fail') return attempts > 0 ? `测试失败 · 修复 ${attempts}` : '测试失败';
