@@ -3,3 +3,5 @@ node_modules/
 *.log
 
 src/web/dist/
+
+.DS_Store

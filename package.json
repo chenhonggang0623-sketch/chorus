@@ -7,6 +7,7 @@
     "chorus": "./src/cli.ts"
   },
   "scripts": {
+    "prepare": "vite build web",
     "build:web": "vite build web",
     "dev:web": "vite web",
     "test": "node --test test/*.test.ts",

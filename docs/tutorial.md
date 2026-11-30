@@ -289,7 +289,7 @@ Chorus 的会话就是普通 `claude -p`，默认继承你真实使用 Claude Co
 ```json
 {
   "permissionMode": "bypassPermissions",
-  "model": "group/ocg",
+  "model": "",
   "effort": "high",
   "auditEffort": "xhigh",
   "copyToWorktree": [".claude", "CLAUDE.md", ".mcp.json", ".env*", "config/local.yaml"]
@@ -302,7 +302,7 @@ Chorus 的会话就是普通 `claude -p`，默认继承你真实使用 Claude Co
 
 `model`、`effort`、`auditEffort` 是可选字段：
 
-- `model` 原样传给 `claude --model`。取值取决于你的模型路由（示例 `group/ocg` 是模型路由器的一个组引用）。不填用 CLI 默认模型。
+- `model` 原样传给 `claude --model`。取值取决于你自己的模型路由，每家的名字都不一样，所以这里留空——不填就用 CLI 默认模型。
 - `effort` 用于开发会话和 `resume`，`auditEffort` 用于审计会话；不填就不传 `--effort`。合法值：`low`、`medium`、`high`、`xhigh`、`max`。
 - 写错的值会被忽略并退回 CLI 默认，不会让任务启动失败。
 
@@ -363,7 +363,7 @@ brief 少字段。goal、allowed paths、acceptance、test command、base、deli
 命令行之外，还有一个本地页面，用来代替「开几个终端窗口盯会话」。
 
 ```bash
-npm run build:web              # 首次或改了前端之后
+npm run build:web              # 改了前端之后才需要；首次 npm install 已自动构建
 chorus serve                   # 默认 http://127.0.0.1:8787
 chorus serve --stop            # 关掉本仓库的控制台
 ```
